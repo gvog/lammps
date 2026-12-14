@@ -11,8 +11,8 @@ post_commands: ! ""
 input_file: in.fourmol
 improper_style: ring
 improper_coeff: ! |
-  1  75.0 120.2
-  2  45.0  59.5
+  1  75.0  59.8
+  2  45.0 120.5
 extract: ! |
   k 1
   theta0 1
