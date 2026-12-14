@@ -2,7 +2,7 @@
 /* ----------------------------------------------------------------------
    LAMMPS - Large-scale Atomic/Molecular Massively Parallel Simulator
    https://www.lammps.org/, Sandia National Laboratories
-   Steve Plimpton, sjplimp@sandia.gov
+   LAMMPS development team: developers@lammps.org
 
    Copyright (2003) Sandia Corporation.  Under the terms of Contract
    DE-AC04-94AL85000 with Sandia Corporation, the U.S. Government retains
@@ -55,12 +55,16 @@ using namespace LAMMPS_NS;
 using namespace MathConst;
 using namespace MathSpecial;
 
-#define TOLERANCE 0.05
-#define SMALL     0.001
+static constexpr double SMALL =     0.001;
 
 /* ---------------------------------------------------------------------- */
 
-ImproperRing::ImproperRing(LAMMPS *lmp) : Improper(lmp) {}
+ImproperRing::ImproperRing(LAMMPS *lmp) : Improper(lmp)
+{
+  // the second atom in the quadruplet is the atom of symmetry
+
+  symmatoms[1] = 1;
+}
 
 /* ---------------------------------------------------------------------- */
 
@@ -91,8 +95,8 @@ void ImproperRing::compute(int eflag, int vflag)
    double   bvec1x[3], bvec1y[3], bvec1z[3],
             bvec2x[3], bvec2y[3], bvec2z[3],
             bvec1n[3], bvec2n[3], bvec_dot[3], bend_angle[3];
-   double   angle_summer, angfac, cfact1, cfact2, cfact3;
-   double   cjiji, ckjji, ckjkj, fix, fiy, fiz, fjx, fjy, fjz, fkx, fky, fkz;
+   double   angle_summer, angfac;
+   double   fix, fiy, fiz, fjx, fjy, fjz, fkx, fky, fkz;
 
   eimproper = 0.0;
   ev_init(eflag,vflag);
@@ -140,7 +144,10 @@ void ImproperRing::compute(int eflag, int vflag)
     for (icomb = 0; icomb < 3; icomb ++)
       {
 
-         /* Bond vector connecting the first and the second atom. */
+         /* Bond vector connecting the second (middle) atom to the first atom.
+            NOTE: both bond vectors point away from the middle atom, so the
+            cosine below is that of the interior angle at the middle atom.
+            This must stay identical to ImproperRingOMP::eval(). */
          bvec1x[icomb] = x[at1[icomb]][0] - x[at2[icomb]][0];
          bvec1y[icomb] = x[at1[icomb]][1] - x[at2[icomb]][1];
          bvec1z[icomb] = x[at1[icomb]][2] - x[at2[icomb]][2];
@@ -157,7 +164,7 @@ void ImproperRing::compute(int eflag, int vflag)
                         + bvec2y[icomb]*bvec2y[icomb]
                         + bvec2z[icomb]*bvec2z[icomb];
 
-         /* Calculate the bending angle of the atom triad: */
+         /* Calculate the cosine of the interior angle at the middle atom: */
          bvec_dot[icomb]   =  bvec2x[icomb]*bvec1x[icomb]
                             + bvec2y[icomb]*bvec1y[icomb]
                             + bvec2z[icomb]*bvec1z[icomb];
@@ -184,10 +191,8 @@ void ImproperRing::compute(int eflag, int vflag)
 
          /* Calculate the derivative of the cosine of the angle with respect to
             positions. */
-         double cal_Dtilde = bvec1n[icomb] * bvec2n[icomb];
-         if (cal_Dtilde < SMALL)
-            cal_Dtilde = SMALL;
-         
+         const double cal_Dtilde = bvec1n[icomb] * bvec2n[icomb];
+
          double inv_cal_Dtilde = 1.0 / cal_Dtilde;
          double inv_cal_D = sqrt(inv_cal_Dtilde);
          double pref = inv_cal_Dtilde * bend_angle[icomb];
