@@ -1,10 +1,11 @@
 .. index:: improper_style ring
+.. index:: improper_style ring/kk
 .. index:: improper_style ring/omp
 
 improper_style ring command
 ===========================
 
-Accelerator Variants: *ring/omp*
+Accelerator Variants: *ring/kk*, *ring/omp*
 
 Syntax
 """"""
@@ -43,21 +44,17 @@ by the :doc:`read_data <read_data>` command) are ordered i,j,k,l then
 :math:`\theta_{ijk}` is the angle between atoms i,j and k,
 :math:`\theta_{kjl}` is the angle between atoms j,k, and l.
 
+.. versionchanged:: TBD
+
 The angle :math:`\theta` in each of the three terms is the interior
 angle at the central atom j, that is, the angle between the two bond
 vectors that point from atom j to the two other atoms of that term.
 For a tetrahedral center such as a methine carbon :math:`\theta_0` is
-therefore about 109.5 degrees.
-
-.. note::
-
-   This is the supplement of the convention used by the *ring* style of
-   the official LAMMPS distribution this version is derived from
-   (stable 22 Jul 2025).  There, the angle between consecutive bond
-   vectors was used, and a :math:`\theta_0` of about 70.5 degrees
-   corresponds to a tetrahedral center.  Coefficients determined for
-   that convention must be converted via
-   :math:`\theta_0 \to 180^\circ - \theta_0`.
+therefore about 109.5 degrees.  Earlier versions used the angle between
+consecutive bond vectors, for which a tetrahedral center corresponds to
+a :math:`\theta_0` of about 70.5 degrees.  Coefficients determined for
+that convention must be converted via
+:math:`\theta_0 \to 180^\circ - \theta_0`.
 
 The "ring" improper style implements the improper potential introduced
 by Destree et al., in Equation (9) of :ref:`(Destree) <Destree>`.  This
@@ -83,6 +80,15 @@ commands:
 .. include:: accel_styles.rst
 
 ----------
+
+Symmetry convention
+"""""""""""""""""""
+
+For the *ring* improper style, the second atom in the quadruplet is the
+atom of symmetry; all other atoms are considered interchangeable.  This
+convention is relevant for operations that require knowledge of how atoms
+are ordered, such as automatic assignment of new improper types by
+:doc:`fix bond/react <fix_bond_react>`.
 
 Restrictions
 """"""""""""

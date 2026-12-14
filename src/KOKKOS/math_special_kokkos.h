@@ -18,20 +18,7 @@
 #include <cmath>
 #include "kokkos_type.h"
 
-namespace LAMMPS_NS {
-
-namespace MathSpecialKokkos {
-
-  /*! Fast tabulated factorial function
-   *
-   *  This function looks up pre-computed factorial values for arguments of n = 0
-   *  to a maximum of 167, which is the maximal value representable by a double
-   *  precision floating point number.  For other values of n a NaN value is returned.
-   *
-   *  \param   n  argument (valid: 0 <= n <= 167)
-   *  \return  value of n! as double precision number or NaN */
-
-  extern double factorial(const int n);
+namespace LAMMPS_NS::MathSpecialKokkos {
 
   /* optimizer friendly implementation of exp2(x).
    *
@@ -58,7 +45,7 @@ namespace MathSpecialKokkos {
   /* double precision constants */
   #define FM_DOUBLE_LOG2OFE  1.4426950408889634074
 
-  /*! Fast implementation of 2^x without argument checks for little endian CPUs
+  /* Fast implementation of 2^x without argument checks for little endian CPUs
    *
    *  This function implements an optimized version of pow(2.0, x) that does not
    *  check for valid arguments and thus may only be used where arguments are well
@@ -71,6 +58,7 @@ namespace MathSpecialKokkos {
    *  \param   x argument
    *  \return  value of 2^x as double precision number */
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   static double exp2_x86(double x)
   {
@@ -111,7 +99,7 @@ namespace MathSpecialKokkos {
   #endif
   }
 
-  /*! Fast implementation of exp(x) for little endian CPUs
+  /* Fast implementation of exp(x) for little endian CPUs
    *
    *  This function implements an optimized version of exp(x) for little endian CPUs.
    *  It calls the exp2_x86(x) function with a suitable prefactor to x to return exp(x).
@@ -123,12 +111,13 @@ namespace MathSpecialKokkos {
    *  \param   x argument
    *  \return  value of e^x as double precision number */
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   static double fm_exp(double x)
   {
   #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
       if (x < -1022.0/FM_DOUBLE_LOG2OFE) return 0;
-      if (x > 1023.0/FM_DOUBLE_LOG2OFE) return INFINITY;
+      if (x > 1023.0/FM_DOUBLE_LOG2OFE) return static_cast<double>(INFINITY);
       return exp2_x86(FM_DOUBLE_LOG2OFE * x);
   #else
       return ::exp(x);
@@ -139,7 +128,7 @@ namespace MathSpecialKokkos {
 
   extern double erfcx_y100(const double y100);
 
-  /*! Fast scaled error function complement exp(x*x)*erfc(x) for coul/long styles
+  /* Fast scaled error function complement exp(x*x)*erfc(x) for coul/long styles
    *
    *  This is a portable fast implementation of exp(x*x)*erfc(x) that can be used
    *  in coul/long pair styles as a replacement for the polynomial expansion that
@@ -159,7 +148,7 @@ namespace MathSpecialKokkos {
       return 2.0 * exp(x * x) - erfcx_y100(400.0 / (4.0 - x));
   }
 
-  /*! Fast implementation of exp(-x*x) for little endian CPUs for coul/long styles
+  /* Fast implementation of exp(-x*x) for little endian CPUs for coul/long styles
    *
    *  This function implements an optimized version of exp(-x*x) based on exp2_x86()
    *  for use with little endian CPUs. If little endian cannot be safely detected,
@@ -180,29 +169,32 @@ namespace MathSpecialKokkos {
 #endif
   }
 
-  /*! Fast inline version of pow(x, 2.0)
+  /* Fast inline version of pow(x, 2.0)
    *
    *  \param   x argument
    *  \return  x*x */
-
+  template<typename T>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static double square(const double &x) { return x * x; }
+  static T square(const T &x) { return x * x; }
 
-  /*! Fast inline version of pow(x, 3.0)
+  /* Fast inline version of pow(x, 3.0)
    *
    *  \param   x argument
    *  \return  x*x */
-
+  template<typename T>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static double cube(const double &x) { return x * x * x; }
+  static T cube(const T &x) { return x * x * x; }
 
   /* Fast inline version of pow(-1.0, n)
    *
    *  \param   n argument (integer)
    *  \return  -1 if n is odd, 1.0 if n is even */
 
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static double powsign(const int n) { return (n & 1) ? -1.0 : 1.0; }
+  static KK_FLOAT powsign(const int n) { return (n & 1) ? static_cast<KK_FLOAT>(-1.0) : static_cast<KK_FLOAT>(1.0); }
 
   /* Fast inline version of pow(x,n) for integer n
    *
@@ -212,19 +204,21 @@ namespace MathSpecialKokkos {
    *  \param   n argument (integer)
    *  \return  value of x^n */
 
+  template<typename T>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static double powint(const double &x, const int n)
+  static T powint(const T &x, const int n)
   {
-    double yy, ww;
+    T yy, ww;
 
-    if (x == 0.0) return 0.0;
+    if (x == static_cast<T>(0)) return static_cast<T>(0);
     int nn = (n > 0) ? n : -n;
     ww = x;
 
-    for (yy = 1.0; nn != 0; nn >>= 1, ww *= ww)
+    for (yy = static_cast<T>(1); nn != 0; nn >>= 1, ww *= ww)
       if (nn & 1) yy *= ww;
 
-    return (n > 0) ? yy : 1.0 / yy;
+    return (n > 0) ? yy : static_cast<T>(1) / yy;
   }
 
   /* Fast inline version of (sin(x)/x)^n as used by PPPM kspace styles
@@ -234,16 +228,18 @@ namespace MathSpecialKokkos {
    *  \param   n argument (integer). Expected to be positive.
    *  \return  value of (sin(x)/x)^n */
 
+  template<typename T>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static double powsinxx(const double &x, int n)
+  static T powsinxx(const T &x, int n)
   {
-    double yy, ww;
+    T yy, ww;
 
-    if (x == 0.0) return 1.0;
+    if (x == static_cast<T>(0)) return static_cast<T>(1);
 
     ww = sin(x) / x;
 
-    for (yy = 1.0; n != 0; n >>= 1, ww *= ww)
+    for (yy = static_cast<T>(1); n != 0; n >>= 1, ww *= ww)
       if (n & 1) yy *= ww;
 
     return yy;
@@ -253,8 +249,10 @@ namespace MathSpecialKokkos {
     ans = v1 - v2
   ------------------------------------------------------------------------- */
 
+  template<typename T>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static void sub3(const double *v1, const double *v2, double *ans)
+  static void sub3(const T *v1, const T *v2, T *ans)
   {
     ans[0] = v1[0] - v2[0];
     ans[1] = v1[1] - v2[1];
@@ -265,13 +263,29 @@ namespace MathSpecialKokkos {
     dot product of 2 vectors
   ------------------------------------------------------------------------- */
 
+  template<typename T>
+// NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  static double dot3(const double *v1, const double *v2)
+  static T dot3(const T *v1, const T *v2)
   {
     return v1[0] * v2[0] + v1[1] * v2[1] + v1[2] * v2[2];
   }
 
-}    // namespace MathSpecialKokkos
-}    // namespace LAMMPS_NS
+  /* ----------------------------------------------------------------------
+    ans = v1 cross v2
+  ------------------------------------------------------------------------- */
+
+  template<typename T>
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  static void cross3(const T *v1, const T *v2, T *ans)
+  {
+    ans[0] = v1[1] * v2[2] - v1[2] * v2[1];
+    ans[1] = v1[2] * v2[0] - v1[0] * v2[2];
+    ans[2] = v1[0] * v2[1] - v1[1] * v2[0];
+  }
+
+} // namespace LAMMPS_NS::MathSpecialKokkos
+
 
 #endif

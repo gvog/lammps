@@ -59,7 +59,7 @@ static constexpr double SMALL =     0.001;
 
 /* ---------------------------------------------------------------------- */
 
-ImproperRing::ImproperRing(LAMMPS *lmp) : Improper(lmp)
+ImproperRing::ImproperRing(LAMMPS *lmp) : Improper(lmp), k(nullptr), chi(nullptr)
 {
   // the second atom in the quadruplet is the atom of symmetry
 
@@ -70,6 +70,8 @@ ImproperRing::ImproperRing(LAMMPS *lmp) : Improper(lmp)
 
 ImproperRing::~ImproperRing()
 {
+  if (copymode) return;
+
   if (allocated) {
     memory->destroy(setflag);
     memory->destroy(k);
@@ -208,18 +210,18 @@ void ImproperRing::compute(int eflag, int vflag)
          fkz = inv_cal_D * bvec1z[icomb] - pref * bvec1n[icomb] * bvec2z[icomb];
 
          /* Multiply by the derivative of the potential: */
-         fix *= -angfac; 
-         fiy *= -angfac; 
+         fix *= -angfac;
+         fiy *= -angfac;
          fiz *= -angfac;
-         
+
          fkx *= -angfac;
          fky *= -angfac;
          fkz *= -angfac;
 
 
          /* Finally, calculate the force acted on the middle atom of the angle.*/
-         fjx = - (fix + fkx);  
-         fjy = - (fiy + fky);  
+         fjx = - (fix + fkx);
+         fjy = - (fiy + fky);
          fjz = - (fiz + fkz);
 
         if      (at1[icomb] == i1)  {f1[0] += fix; f1[1] += fiy; f1[2] += fiz;}

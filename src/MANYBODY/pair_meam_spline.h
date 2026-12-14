@@ -53,11 +53,17 @@ class PairMEAMSpline : public Pair {
 
   // helper functions for compute()
 
-  int ij_to_potl(const int itype, const int jtype, const int ntypes) const
+  // index of the spline function for the elements mapped to atom types itype and jtype.
+  // functions of element pairs are stored in the order of the potential file:
+  // (1,1), (1,2), ..., (1,N), (2,2), (2,3), ..., (N,N)
+
+  [[nodiscard]] int ij_to_potl(const int itype, const int jtype) const
   {
-    return jtype - 1 + (itype - 1) * ntypes - (itype - 1) * itype / 2;
+    const int ielem = (map[itype] < map[jtype]) ? map[itype] : map[jtype];
+    const int jelem = (map[itype] < map[jtype]) ? map[jtype] : map[itype];
+    return jelem + ielem * nelements - ielem * (ielem + 1) / 2;
   }
-  int i_to_potl(const int itype) const { return itype - 1; }
+  [[nodiscard]] int i_to_potl(const int itype) const { return map[itype]; }
 
   int pack_forward_comm(int, int *, double *, int, int *) override;
   void unpack_forward_comm(int, int, double *) override;
@@ -107,7 +113,7 @@ class PairMEAMSpline : public Pair {
     }
 
     /// Returns the number of knots.
-    int numKnots() const { return N; }
+    [[nodiscard]] int numKnots() const { return N; }
 
     /// Parses the spline knots from a text file.
     void parse(class PotentialFileReader &reader, bool isNewFormat);
@@ -116,7 +122,7 @@ class PairMEAMSpline : public Pair {
     void prepareSpline();
 
     /// Evaluates the spline function at position x.
-    inline double eval(double x) const
+    [[nodiscard]] double eval(double x) const
     {
       x -= xmin;
       if (x <= 0.0) {    // Left extrapolation.
@@ -197,13 +203,10 @@ class PairMEAMSpline : public Pair {
     }
 
     /// Returns the number of bytes used by this function object.
-    double memory_usage() const { return sizeof(*this) + sizeof(X[0]) * N * 3; }
+    [[nodiscard]] double memory_usage() const { return sizeof(*this) + sizeof(X[0]) * N * 3; }
 
     /// Returns the cutoff radius of this function.
-    double cutoff() const { return X[N - 1]; }
-
-    /// Writes a Gnuplot script that plots the spline function.
-    void writeGnuplot(const char *filename, const char *title = nullptr) const;
+    [[nodiscard]] double cutoff() const { return X[N - 1]; }
 
     /// Broadcasts the spline function parameters to all processors.
     void communicate(MPI_Comm &world, int me);

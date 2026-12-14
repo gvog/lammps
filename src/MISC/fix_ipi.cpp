@@ -27,6 +27,7 @@
 #include "kspace.h"
 #include "modify.h"
 #include "neighbor.h"
+#include "timer.h"
 #include "update.h"
 
 #include <cstring>
@@ -117,6 +118,8 @@ static void open_socket(int &sockfd, int inet, int port, char *host, Error *erro
     // fills up details of the socket address
     memset(&serv_addr, 0, sizeof(serv_addr));
     serv_addr.sun_family = AF_UNIX;
+    if (strlen(host) + 10 > sizeof(serv_addr.sun_path))
+      error->one(FLERR, "Fix ipi host name is too long for a UNIX socket name");
     strcpy(serv_addr.sun_path, "/tmp/ipi_");
     strcpy(serv_addr.sun_path + 9, host);
 
@@ -163,10 +166,10 @@ static void readbuffer(int sockfd, char *data, int len, Error *error)
 
   while (nr > 0 && n < len) {
     nr = read(sockfd, &data[n], len - n);
-    n += nr;
+    if (nr > 0) n += nr;
   }
 
-  if (n == 0) error->one(FLERR, "Error reading from socket: broken connection");
+  if ((nr < 0) || (n <= 0)) error->one(FLERR, "Error reading from socket: broken connection");
 }
 
 /* ---------------------------------------------------------------------- */
@@ -302,8 +305,17 @@ void FixIPI::initial_integrate(int /*vflag*/)
       else break;
     }
 
-    if (strcmp(header,"EXIT        ") == 0)
-      error->one(FLERR, "Got EXIT message from i-PI. Now leaving!");
+  }
+
+  // All ranks must stop the run when i-PI requests it.
+  MPI_Bcast(header,MSGLEN+1,MPI_CHAR,0,world);
+  if (strcmp(header,"EXIT        ") == 0) {
+    if (master) utils::logmesg(lmp,"Received EXIT from i-PI. Stopping the run.\n");
+    timer->force_timeout();
+    return;
+  }
+
+  if (master) {
 
     // when i-PI signals it has positions to evaluate new forces,
     // read positions and cell data
@@ -311,6 +323,8 @@ void FixIPI::initial_integrate(int /*vflag*/)
       readbuffer(ipisock, (char*) cellh, 9*8, error);
       readbuffer(ipisock, (char*) cellih, 9*8, error);
       readbuffer(ipisock, (char*) &nat, 4, error);
+      if ((nat <= 0) || ((bigint) nat > 10*atom->natoms))
+        error->one(FLERR, "Fix ipi received an invalid number of atoms from the server");
 
       // allocate buffer, but only do this once.
       if (bsize==0) {
@@ -425,7 +439,7 @@ void FixIPI::initial_integrate(int /*vflag*/)
   }
 
   // compute PE. makes sure that it will be evaluated at next step
-  modify->compute[modify->find_compute("thermo_pe")]->invoked_scalar = -1;
+  modify->get_compute_by_id("thermo_pe")->invoked_scalar = -1;
   modify->addstep_compute_all(update->ntimestep+1);
 
   hasdata=1;
@@ -433,6 +447,9 @@ void FixIPI::initial_integrate(int /*vflag*/)
 
 void FixIPI::final_integrate()
 {
+  // An EXIT in initial_integrate stops communication for this step.
+  if (timer->is_timeout()) return;
+
   /* This is called after forces and energy have been computed. Now we only need to
    * communicate them back to i-PI so that the integration can continue. */
   char header[MSGLEN+1];
@@ -501,8 +518,17 @@ void FixIPI::final_integrate()
       else break;
     }
 
-    if (strcmp(header,"EXIT        ") == 0)
-      error->one(FLERR, "Got EXIT message from i-PI. Now leaving!");
+  }
+
+  // All ranks must stop the run when i-PI requests it.
+  MPI_Bcast(header,MSGLEN+1,MPI_CHAR,0,world);
+  if (strcmp(header,"EXIT        ") == 0) {
+    if (master) utils::logmesg(lmp,"Received EXIT from i-PI. Stopping the run.\n");
+    timer->force_timeout();
+    return;
+  }
+
+  if (master) {
 
     if (strcmp(header,"GETFORCE    ") == 0)  {
       // return force and energy data

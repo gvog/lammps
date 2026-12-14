@@ -21,6 +21,7 @@
 
 #include "accelerator_kokkos.h"
 #include "atom.h"
+#include "atom_masks.h"
 #include "atom_vec.h"
 #include "comm.h"
 #include "command.h"
@@ -70,9 +71,6 @@
 
 /// string buffer for error messages of global errors
 static std::string lammps_last_global_errormessage;
-
-/// maximum number of groups
-static constexpr int LMP_MAX_GROUP = 32;
 
 using namespace LAMMPS_NS;
 
@@ -137,6 +135,18 @@ static void ptr_argument_warning()
     lammps_last_global_errormessage = std::move(message);   \
   }
 
+/* ----------------------------------------------------------------------
+   local index of the atom with an atom ID provided by the caller, or -1.
+   Atom::map() does not check its argument, so atom IDs outside the range
+   of the atom map (1 to map_tag_max) are rejected here.
+------------------------------------------------------------------------- */
+
+static int map_atom_id(Atom *atom, tagint id)
+{
+  if ((id <= 0) || (id > atom->map_tag_max)) return -1;
+  return atom->map(id);
+}
+
 // ----------------------------------------------------------------------
 // Library functions to create/destroy an instance of LAMMPS
 // ----------------------------------------------------------------------
@@ -165,7 +175,7 @@ fails a null pointer is returned.
    possible to provide the address of a pointer variable as final
    argument *ptr*\ .
 
-.. deprecated:: 18Sep2020
+.. versionremoved:: 18Sep2020
 
    The *ptr* argument will be removed in a future release of LAMMPS.
    It should be set to ``NULL`` instead.
@@ -240,7 +250,7 @@ fails a null pointer is returned.
    possible to provide the address of a pointer variable as final
    argument *ptr*\ .
 
-.. deprecated:: 18Sep2020
+.. versionremoved:: 18Sep2020
 
    The *ptr* argument will be removed in a future release of LAMMPS.
    It should be set to ``NULL`` instead.
@@ -596,24 +606,35 @@ char *lammps_expand(void *handle, const char *line)
     STORE_ERROR_MESSAGE(lmp, mesg);
     return nullptr;
   }
-  char *copy, *work;
+  char *copy = nullptr, *work = nullptr, *result = nullptr;
   int n, maxcopy, maxwork;
 
   if (!line) return nullptr;
 
+  // Input::substitute() may grow the buffers with Memory::srealloc(),
+  // so they must be allocated with Memory::smalloc() and not malloc()
+
   BEGIN_CAPTURE
   {
     n = strlen(line) + 1;
-    copy = (char *) malloc(n * sizeof(char));
-    work = (char *) malloc(n * sizeof(char));
+    copy = (char *) lmp->memory->smalloc(n * sizeof(char), "lammps_expand:copy");
+    work = (char *) lmp->memory->smalloc(n * sizeof(char), "lammps_expand:work");
     maxwork = maxcopy = n;
     memcpy(copy, line, maxcopy);
     lmp->input->substitute(copy, work, maxcopy, maxwork, 0);
-    free(work);
   }
   END_CAPTURE
 
-  return copy;
+  // return the expanded string in a buffer that can be freed with lammps_free()
+
+  if (copy) {
+    n = strlen(copy) + 1;
+    result = (char *) malloc(n * sizeof(char));
+    if (result) memcpy(result, copy, n);
+  }
+  lmp->memory->sfree(copy);
+  lmp->memory->sfree(work);
+  return result;
 }
 
 // ----------------------------------------------------------------------
@@ -803,9 +824,9 @@ void lammps_commands_string(void *handle, const char *str)
       else
         cmd = line;
 
-      if (utils::strmatch(line, "\"\"\".*\"\"\"")) {
+      if (utils::strmatch(line, R"(""".*""")")) {
         triple = false;
-      } else if (utils::strmatch(line, "\"\"\"")) {
+      } else if (utils::strmatch(line, R"(""")")) {
         triple = !triple;
       }
       if (triple) cmd += '\n';
@@ -838,7 +859,7 @@ void lammps_commands_string(void *handle, const char *str)
           }
         }
         // stop processing when quit command is found
-        if (words.size() && (words[0] == "quit")) {
+        if (!words.empty() && (words[0] == "quit")) {
           if (lmp->comm->me == 0)
             utils::logmesg(lmp, "Encountered a 'quit' command. Stopping ...\n");
           break;
@@ -1338,6 +1359,9 @@ be called without a valid LAMMPS object handle (it is ignored).
    * - imageint
      - size of the ``imageint`` integer type, 4 or 8 bytes.
        Set at :ref:`compile time <size>`.
+   * - MAX_GROUP
+     - size of the bitmask for groups in bits, should be 32.
+       Currently hard coded.
 
 .. _extract_image_masks:
 
@@ -1416,7 +1440,7 @@ internally by the :doc:`Fortran interface <Fortran>` and are not likely to be us
    * - comm_layout
      - communication layout (0 = LAYOUT_UNIFORM, 1 = LAYOUT_NONUNIFORM, 2 = LAYOUT_TILED)
    * - comm_mode
-     - communication mode (0 = SINGLE, 1 = MULTI, 2 = MULTIOLD)
+     - communication mode (0 = SINGLE, 1 = MULTI)
    * - ghost_velocity
      - whether velocities are communicated for ghost atoms (0 = no, 1 = yes)
 
@@ -1512,8 +1536,14 @@ internally by the :doc:`Fortran interface <Fortran>` and are not likely to be us
      - 1 if the atom style includes per-atom masses, 0 if there are per-type masses. See :doc:`atom_style`.
    * - radius_flag
      - 1 if the atom style includes a per-atom radius. See :doc:`atom_style`.
+   * - body_flag
+     - 1 if the atom style describes body particles. See :doc:`atom_style`.
    * - ellipsoid_flag
      - 1 if the atom style describes extended particles that may be ellipsoidal. See :doc:`atom_style`.
+   * - line_flag
+     - 1 if the atom style describes line particles. See :doc:`atom_style`.
+   * - tri_flag
+     - 1 if the atom style describes tri particles. See :doc:`atom_style`.
    * - omega_flag
      - 1 if the atom style can store per-atom rotational velocities. See :doc:`atom_style`.
    * - torque_flag
@@ -1551,6 +1581,8 @@ int lammps_extract_setting(void *handle, const char *keyword)
   if (strcmp(keyword,"bigint") == 0) return sizeof(bigint);
   if (strcmp(keyword,"tagint") == 0) return sizeof(tagint);
   if (strcmp(keyword,"imageint") == 0) return sizeof(imageint);
+
+  if (strcmp(keyword,"MAX_GROUP") == 0) return Group::MAX_GROUP;
 
   if (strcmp(keyword,"IMGMASK") == 0) return IMGMASK;
   if (strcmp(keyword,"IMGBITS") == 0) return IMGBITS;
@@ -1617,7 +1649,11 @@ int lammps_extract_setting(void *handle, const char *keyword)
   if (strcmp(keyword,"rmass_flag") == 0) return lmp->atom->rmass_flag;
   if (strcmp(keyword,"radius_flag") == 0) return lmp->atom->radius_flag;
 
+  if (strcmp(keyword,"body_flag") == 0) return lmp->atom->body_flag;
   if (strcmp(keyword,"ellipsoid_flag") == 0) return lmp->atom->ellipsoid_flag;
+  if (strcmp(keyword,"line_flag") == 0) return lmp->atom->line_flag;
+  if (strcmp(keyword,"tri_flag") == 0) return lmp->atom->tri_flag;
+
   if (strcmp(keyword,"omega_flag") == 0) return lmp->atom->omega_flag;
   if (strcmp(keyword,"torque_flag") == 0) return lmp->atom->torque_flag;
   if (strcmp(keyword,"angmom_flag") == 0) return lmp->atom->angmom_flag;
@@ -1699,6 +1735,9 @@ int lammps_extract_global_datatype(void * /*handle*/, const char *name)
   if (strcmp(name,"special_lj") == 0) return LAMMPS_DOUBLE;
   if (strcmp(name,"special_coul") == 0) return LAMMPS_DOUBLE;
 
+  if (strcmp(name,"neigh_skin") == 0) return LAMMPS_DOUBLE;
+  if (strcmp(name,"neigh_cutmin") == 0) return LAMMPS_DOUBLE;
+  if (strcmp(name,"neigh_cutmax") == 0) return LAMMPS_DOUBLE;
   if (strcmp(name,"neigh_bondlist") == 0) return LAMMPS_INT_2D;
   if (strcmp(name,"neigh_anglelist") == 0) return LAMMPS_INT_2D;
   if (strcmp(name,"neigh_dihedrallist") == 0) return LAMMPS_INT_2D;
@@ -2055,6 +2094,18 @@ Get length of lists with :ref:`lammps_extract_setting() <extract_neighbor_settin
      - Type
      - Length
      - Description
+   * - neigh_skin
+     - double
+     - 1
+     - neighbor list skin
+   * - neigh_cutmin
+     - double
+     - 1
+     - minimum neighbor cutoff across all type pairs
+   * - neigh_cutmax
+     - double
+     - 1
+     - maximum neighbor cutoff across all type pairs
    * - neigh_bondlist
      - 2d int
      - nbondlist
@@ -2312,6 +2363,9 @@ void *lammps_extract_global(void *handle, const char *name)
 
   if (strcmp(name,"q_flag") == 0) return (void *) &lmp->atom->q_flag;
 
+  if (strcmp(name,"neigh_skin") == 0) return (void *) &lmp->neighbor->skin;
+  if (strcmp(name,"neigh_cutmin") == 0) return (void *) &lmp->neighbor->cutneighmin;
+  if (strcmp(name,"neigh_cutmax") == 0) return (void *) &lmp->neighbor->cutneighmax;
   if (strcmp(name,"neigh_bondlist") == 0) return (void *) lmp->neighbor->bondlist;
   if (strcmp(name,"neigh_anglelist") == 0) return (void *) lmp->neighbor->anglelist;
   if (strcmp(name,"neigh_dihedrallist") == 0) return (void *) lmp->neighbor->dihedrallist;
@@ -2454,7 +2508,7 @@ int lammps_map_atom(void *handle, const void *id)
 
   const auto *tag = (const tagint *) id;
   if (lmp->atom->map_style > Atom::MAP_NONE)
-    return lmp->atom->map(*tag);
+    return map_atom_id(lmp->atom, *tag);
   else
     return -1;
 }
@@ -2554,6 +2608,22 @@ A table with supported keywords is included in the documentation of the
    The pointers returned by this function are generally not persistent
    since per-atom data may be re-distributed, re-allocated, and
    re-ordered at every re-neighboring operation.
+
+.. note::
+
+   When running with the KOKKOS package and per-atom data residing on an
+   accelerator device (e.g. a GPU), the requested data is synchronized from
+   the device to the host before the pointer is returned, so that the host
+   data accessed through it is current even when this function is called
+   between output steps (for example from the LAMMPS GUI or a Python script
+   while a run is in progress).
+
+.. versionchanged:: 4Jul2026
+
+When using the KOKKOS package with a device back end, per-atom data is now
+synchronized from the device to the host before the pointer is returned.
+Previously the host copy could be out-of-date for calls not aligned with an
+output or end-of-run step.
 
 \endverbatim
  *
@@ -3218,7 +3288,7 @@ static int set_variable_deprecated_flag = 1;
 /** Set the value of a string-style variable.
 \verbatim embed:rst
 
-.. deprecated:: 7Feb2024
+.. versionremoved:: 7Feb2024
 
 This function assigns a new value from the string str to the
 string-style variable *name*.  This is a way to directly change the
@@ -3375,7 +3445,7 @@ int lammps_variable_info(void *handle, int idx, char *buffer, int buf_size) {
   }
   Info info(lmp);
 
-  if ((idx >= 0) && (idx < lmp->input->variable->nvar)) {
+  if ((idx >= 0) && (idx < lmp->input->variable->get_nvar())) {
     auto varinfo = info.get_variable_info(idx);
     strncpy(buffer, varinfo.c_str(), buf_size);
     return 1;
@@ -3868,6 +3938,9 @@ x[100][2], x[57][0], x[57][1], x[57][2], x[210][0], :math:`\dots`);
 *data* must be pre-allocated by the caller to length
 (*count* :math:`\times` *ndata*).
 
+Entries for atom IDs that do not exist (e.g. zero, negative, or larger
+than the largest atom ID) are set to zero.
+
 .. admonition:: Restrictions
     :class: warning
 
@@ -3952,14 +4025,14 @@ void lammps_gather_atoms_subset(void *handle, const char *name, int dtype,
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal)
             copy[i] = vector[m];
         }
 
       } else if (imgunpack) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal) {
             offset = count*i;
             const int image = vector[m];
             copy[offset++] = (image & IMGMASK) - IMGMAX;
@@ -3971,7 +4044,7 @@ void lammps_gather_atoms_subset(void *handle, const char *name, int dtype,
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal) {
             offset = count*i;
             for (j = 0; j < count; j++)
               copy[offset++] = array[m][j];
@@ -3997,14 +4070,14 @@ void lammps_gather_atoms_subset(void *handle, const char *name, int dtype,
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal)
             copy[i] = vector[m];
         }
 
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal) {
             offset = count*i;
             for (j = 0; j < count; j++)
               copy[offset++] = array[m][j];
@@ -4034,6 +4107,9 @@ The *data* array needs to be ordered in groups of *count* values, sorted by
 atom ID (e.g., if *name* is *x* and *count* = 3, then
 *data* = {x[0][0], x[0][1], x[0][2], x[1][0], x[1][1], x[1][2], x[2][0],
 :math:`\dots`}); *data* must be of length (*count* :math:`\times` *natoms*).
+
+The atom IDs (*name* = "id") cannot be changed with this function; the
+:doc:`reset_atoms id <reset_atoms>` command renumbers atoms.
 
 .. admonition:: Restrictions
     :class: warning
@@ -4093,6 +4169,12 @@ void lammps_scatter_atoms(void *handle, const char *name, int dtype, int count, 
                       "{}(): Atom-IDs must exist, be consecutive, and be mapped", FNERR);
 
     int natoms = static_cast<int> (lmp->atom->natoms);
+
+    // changing atom IDs here would leave the atom map and bond partners inconsistent
+
+    if (strcmp(name, "id") == 0)
+      lmp->error->all(FLERR, Error::NOLASTLINE,
+                      "{}(): Cannot change atom IDs, use the reset_atoms id command", FNERR);
 
     void *vptr = lmp->atom->extract(name);
     if (!vptr) lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): unknown property {}", FNERR, name);
@@ -4174,6 +4256,12 @@ to be the array {x[1][0], x[1][1], x[1][2], x[100][0], x[100][1], x[100][2],
 x[57][0], x[57][1], x[57][2]}, then *count* = 3, *ndata* = 3, and *ids* would
 be {1, 100, 57}.
 
+Atom IDs that do not exist (e.g. zero, negative, or larger than the
+largest atom ID) are skipped.
+
+The atom IDs (*name* = "id") cannot be changed with this function; the
+:doc:`reset_atoms id <reset_atoms>` command renumbers atoms.
+
 .. admonition:: Restrictions
     :class: warning
 
@@ -4245,6 +4333,12 @@ void lammps_scatter_atoms_subset(void *handle, const char *name, int dtype,
     if (flag)
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Atom-IDs must exist and be mapped", FNERR);
 
+    // changing atom IDs here would leave the atom map and bond partners inconsistent
+
+    if (strcmp(name, "id") == 0)
+      lmp->error->all(FLERR, Error::NOLASTLINE,
+                      "{}(): Cannot change atom IDs, use the reset_atoms id command", FNERR);
+
     void *vptr = lmp->atom->extract(name);
     if (!vptr) lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Unknown property {}", FNERR, name);
 
@@ -4260,14 +4354,14 @@ void lammps_scatter_atoms_subset(void *handle, const char *name, int dtype,
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0)
             vector[m] = dptr[i];
         }
 
       } else if (imgpack) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0) {
             offset = count*i;
             int image = dptr[offset++] + IMGMAX;
             image += (dptr[offset++] + IMGMAX) << IMGBITS;
@@ -4279,7 +4373,7 @@ void lammps_scatter_atoms_subset(void *handle, const char *name, int dtype,
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0) {
             offset = count*i;
             for (j = 0; j < count; j++)
               array[m][j] = dptr[offset++];
@@ -4297,14 +4391,14 @@ void lammps_scatter_atoms_subset(void *handle, const char *name, int dtype,
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0)
             vector[m] = dptr[i];
         }
 
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0) {
             offset = count*i;
             for (j = 0; j < count; j++)
               array[m][j] = dptr[offset++];
@@ -5339,6 +5433,9 @@ look like {x[100][0], x[100][1], x[100][2], x[57][0], x[57][1], x[57][2], x[210]
 :math:`\dots`}); *ids* must be provided by the user with length *ndata*, and *data* must be
 pre-allocated by the caller to length (*count*\ :math:`{}\times{}`\ *ndata*).
 
+Entries for atom IDs that do not exist (e.g. zero, negative, or larger
+than the largest atom ID) are set to zero.
+
 .. admonition:: Restrictions
     :class: warning
 
@@ -5527,14 +5624,14 @@ void lammps_gather_subset(void *handle, const char *name, int dtype, int count, 
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal)
             copy[i] = vector[m];
         }
 
       } else if (imgunpack) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal) {
             offset = count*i;
             const int image = vector[m];
             copy[offset++] = (image & IMGMASK) - IMGMAX;
@@ -5546,7 +5643,7 @@ void lammps_gather_subset(void *handle, const char *name, int dtype, int count, 
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal) {
             offset = count*i;
             for (j = 0; j < count; j++)
               copy[offset++] = array[m][j];
@@ -5573,14 +5670,14 @@ void lammps_gather_subset(void *handle, const char *name, int dtype, int count, 
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal)
             copy[i] = vector[m];
         }
 
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0 && m < nlocal) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0 && m < nlocal) {
             offset = count*i;
             for (j = 0; j < count; j++)
               copy[offset++] = array[m][j];
@@ -5609,6 +5706,9 @@ atoms, unordered.
 The *data* array needs to be ordered in groups of *count* values, sorted by atom ID (e.g., if
 *name* is *x* and *count* = 3, then *data* = {x[0][0], x[0][1], x[0][2], x[1][0], x[1][1],
 x[1][2], x[2][0], :math:`\dots`}); *data* must be of length (*count* :math:`\times` *natoms*).
+
+The atom IDs (*name* = "id") cannot be changed with this function; the
+:doc:`reset_atoms id <reset_atoms>` command renumbers atoms.
 
 .. admonition:: Restrictions
     :class: warning
@@ -5689,6 +5789,12 @@ void lammps_scatter(void *handle, const char *name, int dtype, int count, void *
                       "{}(): Atom-IDs must exist, be consecutive, and be mapped", FNERR);
 
     int natoms = static_cast<int> (lmp->atom->natoms);
+    // changing atom IDs here would leave the atom map and bond partners inconsistent
+
+    if (strcmp(name, "id") == 0)
+      lmp->error->all(FLERR, Error::NOLASTLINE,
+                      "{}(): Cannot change atom IDs, use the reset_atoms id command", FNERR);
+
     void *vptr = lmp->atom->extract(name);
 
     // fix
@@ -5853,6 +5959,12 @@ to be the array {x[1][0], x[1][1], x[1][2], x[100][0], x[100][1], x[100][2],
 x[57][0], x[57][1], x[57][2]}, then *count* = 3, *ndata* = 3, and *ids* would
 be {1, 100, 57}.
 
+Atom IDs that do not exist (e.g. zero, negative, or larger than the
+largest atom ID) are skipped.
+
+The atom IDs (*name* = "id") cannot be changed with this function; the
+:doc:`reset_atoms id <reset_atoms>` command renumbers atoms.
+
 .. admonition:: Restrictions
     :class: warning
 
@@ -5929,6 +6041,12 @@ void lammps_scatter_subset(void *handle, const char *name, int dtype, int count,
     if (lmp->atom->map_style == Atom::MAP_NONE) flag = 1;
     if (flag)
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Atom-IDs must exist and be mapped", FNERR);
+
+    // changing atom IDs here would leave the atom map and bond partners inconsistent
+
+    if (strcmp(name, "id") == 0)
+      lmp->error->all(FLERR, Error::NOLASTLINE,
+                      "{}(): Cannot change atom IDs, use the reset_atoms id command", FNERR);
 
     void *vptr = lmp->atom->extract(name);
 
@@ -6027,14 +6145,14 @@ void lammps_scatter_subset(void *handle, const char *name, int dtype, int count,
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0)
             vector[m] = dptr[i];
         }
 
       } else if (imgpack) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0) {
             offset = count*i;
             int image = dptr[offset++] + IMGMAX;
             image += (dptr[offset++] + IMGMAX) << IMGBITS;
@@ -6046,7 +6164,7 @@ void lammps_scatter_subset(void *handle, const char *name, int dtype, int count,
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0) {
             offset = count*i;
             for (j = 0; j < count; j++)
               array[m][j] = dptr[offset++];
@@ -6064,14 +6182,14 @@ void lammps_scatter_subset(void *handle, const char *name, int dtype, int count,
       if (count == 1) {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0)
+          if ((m = map_atom_id(lmp->atom, id)) >= 0)
             vector[m] = dptr[i];
         }
 
       } else {
         for (i = 0; i < ndata; i++) {
           id = ids[i];
-          if ((m = lmp->atom->map(id)) >= 0) {
+          if ((m = map_atom_id(lmp->atom, id)) >= 0) {
             offset = count*i;
             for (j = 0; j < count; j++)
               array[m][j] = dptr[offset++];
@@ -6119,8 +6237,17 @@ provided.
 The function returns the number of atoms created or -1 on failure (e.g.,
 when called before as box has been created).
 
+The function stops with an error and creates no atoms when an atom type
+is outside the range 1 to the number of atom types or when an atom ID
+is zero or negative.  Like the :doc:`create_atoms command <create_atoms>`,
+it checks the atom IDs after creating the atoms, e.g. for duplicate IDs.
+The function now returns -1 in all cases where it stops with an error.
+
 Coordinates and velocities have to be given in a 1d-array in the order
 X(1), Y(1), Z(1), X(2), Y(2), Z(2), ..., X(N), Y(N), Z(N).
+
+All MPI processes must be called with the same data: each of them
+creates the atoms that fall into its subdomain.
 
 \endverbatim
  *
@@ -6150,6 +6277,7 @@ int lammps_create_atoms(void *handle, int n, const tagint *id, const int *type,
   }
   if (!type || !x) return -1;
   bigint natoms_prev = lmp->atom->natoms;
+  int ncreated = -1;
 
   BEGIN_CAPTURE
   {
@@ -6161,12 +6289,42 @@ int lammps_create_atoms(void *handle, int n, const tagint *id, const int *type,
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Must have atom IDs to create atoms", FNERR);
     }
 
+    // check atom types and atom IDs of all N atoms before creating any of them.
+    // all MPI ranks get the same data, so they all stop with the same error.
+
+    for (int i = 0; i < n; i++) {
+      if ((type[i] <= 0) || (type[i] > lmp->atom->ntypes))
+        lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Invalid atom type {} for atom {} of {}",
+                        FNERR, type[i], i + 1, n);
+      if (id && ((id[i] <= 0) || (id[i] >= MAXTAGINT)))
+        lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Invalid atom ID {} for atom {} of {}",
+                        FNERR, id[i], i + 1, n);
+    }
+
     // loop over all N atoms on all MPI ranks
     // if this proc would own it based on its coordinates, invoke create_atom()
     // optionally set atom tags and velocities
 
     Atom *atom = lmp->atom;
     Domain *domain = lmp->domain;
+
+    // clear global->local map for owned and ghost atoms
+    // clear ghost count and any ghost bonus data internal to AtomVec
+    // same logic as in CreateAtoms::command() and at the beginning of Comm::exchange()
+    // do it now b/c creating atoms will overwrite ghost atoms
+
+    if (atom->map_style != Atom::MAP_NONE) atom->map_clear();
+    atom->nghost = 0;
+    atom->avec->clear_bonus();
+
+    // the loop below creates atoms and writes their per-atom data through the
+    // plain pointers, so bring the host side up to date first and hand the
+    // writes over afterwards; without the KOKKOS package these do nothing.
+    // both are needed here: this function is typically called between runs,
+    // when the device holds the newer copy of the per-atom arrays
+
+    atom->sync_host_arrays(ALL_MASK);
+
     int nlocal = atom->nlocal;
 
     int nlocal_prev = nlocal;
@@ -6213,9 +6371,15 @@ int lammps_create_atoms(void *handle, int n, const tagint *id, const int *type,
     MPI_Allreduce(&ncurrent,&lmp->atom->natoms,1,MPI_LMP_BIGINT,
                   MPI_SUM,lmp->world);
 
+    // check that atom IDs are valid, same as the create_atoms command
+
+    atom->tag_check();
+
     // init per-atom fix/compute/variable values for created atoms
 
     atom->data_fix_compute_variable(nlocal_prev,nlocal);
+
+    atom->modified_host_arrays(ALL_MASK);
 
     // if global map exists, reset it
     // invoke map_init() b/c atom count has grown
@@ -6224,9 +6388,10 @@ int lammps_create_atoms(void *handle, int n, const tagint *id, const int *type,
       lmp->atom->map_init();
       lmp->atom->map_set();
     }
+    ncreated = (int) (lmp->atom->natoms - natoms_prev);
   }
   END_CAPTURE;
-  return (int) lmp->atom->natoms - natoms_prev;
+  return ncreated;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -6417,28 +6582,32 @@ int lammps_find_compute_neighlist(void *handle, const char *id, int reqid) {
 
 // helper Command class for a single neighbor list build
 
-namespace LAMMPS_NS {
-  class NeighProxy : protected Command
-  {
+namespace {
+// NOLINTBEGIN
+class NeighProxy : protected Command {
  public:
   NeighProxy(class LAMMPS *lmp) : Command(lmp), neigh_idx(-1) {};
 
   void command(int, char **) override;
-  int get_index() const { return neigh_idx; }
+  [[nodiscard]] int get_index() const { return neigh_idx; }
+
  protected:
   int neigh_idx;
 };
-}
+// NOLINTEND
 
 void NeighProxy::command(int narg, char **arg)
 {
   neigh_idx = -1;
   if (narg != 3) return;
   auto *req = neighbor->add_request(this, arg[0]);
-  int flags = atoi(arg[1]);
-  double cutoff = atof(arg[2]);
+  int flags = utils::inumeric(FLERR, arg[1], false, lmp);
+  double cutoff = utils::numeric(FLERR, arg[2], false, lmp);
   req->apply_flags(flags);
-  if (cutoff > 0.0) req->set_cutoff(cutoff);
+  if (cutoff > 0.0) {
+    // library-requested cutoff applies to all types
+    req->set_cutoff_fixed(cutoff);
+  }
   lmp->init();
 
   // setup domain, communication and neighboring
@@ -6468,6 +6637,7 @@ void NeighProxy::command(int narg, char **arg)
     }
   }
 }
+}    // namespace
 
 /** Build a single neighbor list in between runs and return its index
  *
@@ -6535,6 +6705,30 @@ int lammps_neighlist_num_elements(void *handle, int idx) {
 /** Return atom local index, number of neighbors, and array of neighbor local
  * atom indices of neighbor list entry
  *
+\verbatim embed:rst
+
+.. note::
+
+   The array of neighbors is part of the neighbor list itself, so the
+   neighbor indices are stored the same way LAMMPS uses them internally.
+   For systems with :doc:`special neighbors <special_bonds>` (pairs of
+   atoms connected by bonds, angles, or dihedrals), the two highest bits
+   of a neighbor index may be set to record whether that pair is a 1-2,
+   1-3, or 1-4 neighbor.  Such indices are very large or negative numbers
+   and must have those bits removed before they can be used as local atom
+   indices, e.g. with ``j = neighbors[jj] & 0x1FFFFFFF;``.  The value of
+   ``(neighbors[jj] >> 30) & 3`` is 1, 2, or 3 for 1-2, 1-3, or 1-4
+   neighbors, respectively, and 0 for all other neighbors.
+
+   No bits are set for special neighbors with weighting factors of 1.0
+   for both Lennard-Jones and Coulomb interactions.  Special neighbors
+   with weighting factors of 0.0 for both are removed from the neighbor
+   list instead, except for the cases listed in the :doc:`special_bonds
+   <special_bonds>` command documentation (e.g. when a KSpace style is
+   used), where the bits are set for all special neighbors.
+
+\endverbatim
+ *
  * \param handle          pointer to a previously created LAMMPS instance cast to ``void *``.
  * \param idx             index of this neighbor list in the list of all neighbor lists
  * \param element         index of this neighbor list entry
@@ -6586,7 +6780,9 @@ The :cpp:func:`lammps_version` function returns an integer representing
 the version of the LAMMPS code in the format YYYYMMDD.  This can be used
 to implement backward compatibility in software using the LAMMPS library
 interface.  The specific format guarantees, that this version number is
-growing with every new LAMMPS release.
+growing with every new LAMMPS release.  For a development or maintenance
+version of LAMMPS, the number is one larger than that of the release it
+is based on, so it is not always a valid date.
 
 \endverbatim
  *
@@ -6653,6 +6849,31 @@ int lammps_config_has_mpi_support()
   return 0;
 #else
   return sizeof(MPI_Comm);
+#endif
+}
+
+/* ---------------------------------------------------------------------- */
+
+/** This function is used to query whether LAMMPS was compiled with
+ *  OpenMP enabled.
+ *
+\verbatim embed:rst
+
+.. versionadded:: 10Sep2025
+
+*See also*
+   :cpp:func:`lammps_config_has_mpi_support`
+
+\endverbatim
+ *
+ * \return 1 when compiled with OpenMP enabled, otherwise 0 */
+
+int lammps_config_has_omp_support()
+{
+#ifdef _OPENMP
+  return 1;
+#else
+  return 0;
 #endif
 }
 
@@ -6737,7 +6958,7 @@ int lammps_config_has_ffmpeg_support() {
 
 \verbatim embed:rst
 
-.. versionadded::29Aug2024
+.. versionadded:: 29Aug2024
 
 The LAMMPS :doc:`geturl command <geturl>` supports downloading files
 through using `the libcurl library <https://curl.se/libcurl/>`_.
@@ -6757,7 +6978,7 @@ int lammps_config_has_curl_support() {
  *
 \verbatim embed:rst
 
-.. deprecated:: 21Nov2023
+.. versionremoved:: 21Nov2023
 
    LAMMPS has now exceptions always enabled, so this function
    will now always return 1 and can be removed from applications
@@ -7115,7 +7336,7 @@ int lammps_id_count(void *handle, const char *category) {
   } else if (strcmp(category,"region") == 0) {
     return lmp->domain->get_region_list().size();
   } else if (strcmp(category,"variable") == 0) {
-    return lmp->input->variable->nvar;
+    return lmp->input->variable->get_nvar();
   }
   return 0;
 }
@@ -7174,7 +7395,7 @@ int lammps_id_name(void *handle, const char *category, int idx, char *buffer, in
     }
   } else if (strcmp(category,"group") == 0) {
     // the list of groups may have "holes". So the available range is always 0 to 32
-    if ((idx >= 0) && (idx < LMP_MAX_GROUP)) {
+    if ((idx >= 0) && (idx < Group::MAX_GROUP)) {
       if (lmp->group->names[idx]) {
         strncpy(buffer, lmp->group->names[idx], buf_size);
         return 1;
@@ -7195,8 +7416,9 @@ int lammps_id_name(void *handle, const char *category, int idx, char *buffer, in
       return 1;
     }
   } else if (strcmp(category,"variable") == 0) {
-    if ((idx >= 0) && (idx < lmp->input->variable->nvar)) {
-      strncpy(buffer, lmp->input->variable->names[idx], buf_size);
+    if ((idx >= 0) && (idx < lmp->input->variable->get_nvar()) &&
+        lmp->input->variable->get_name(idx)) {
+      strncpy(buffer, lmp->input->variable->get_name(idx), buf_size);
       return 1;
     }
   }
@@ -7398,7 +7620,7 @@ void lammps_set_fix_external_callback(void *handle, const char *id, FixExternalF
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal *>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !(utils::strmatch(fix->style, "^external")))
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} is not of style external", FNERR, id);
 
     fext->set_callback(callback, ptr);
@@ -7466,7 +7688,7 @@ double **lammps_fix_external_get_force(void *handle, const char *id)
     if (!fix)
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
-    if (strcmp("external",fix->style) != 0)
+    if (!utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} is not of style external", FNERR, id);
 
     int tmp;
@@ -7521,7 +7743,7 @@ void lammps_fix_external_set_energy_global(void *handle, const char *id, double 
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal*>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "Fix {} is not of style external", FNERR, id);
 
     fext->set_energy_global(eng);
@@ -7576,7 +7798,7 @@ void lammps_fix_external_set_virial_global(void *handle, const char *id, double 
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal*>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} is not of style external", FNERR, id);
 
     fext->set_virial_global(virial);
@@ -7631,7 +7853,7 @@ void lammps_fix_external_set_energy_peratom(void *handle, const char *id, double
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal*>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "Fix {} is not of style external", FNERR, id);
 
     fext->set_energy_peratom(eng);
@@ -7689,7 +7911,7 @@ void lammps_fix_external_set_virial_peratom(void *handle, const char *id, double
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal*>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} is not of style external", FNERR, id);
 
     fext->set_virial_peratom(virial);
@@ -7740,7 +7962,7 @@ void lammps_fix_external_set_vector_length(void *handle, const char *id, int len
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal*>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} is not of style external", FNERR, id);
 
     fext->set_vector_length(len);
@@ -7801,7 +8023,7 @@ void lammps_fix_external_set_vector(void *handle, const char *id, int idx, doubl
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} does not exist", FNERR, id);
 
     auto *fext = dynamic_cast<FixExternal*>(fix);
-    if (!fext || (strcmp("external",fix->style) != 0))
+    if (!fext || !utils::strmatch(fix->style,"^external"))
       lmp->error->all(FLERR, Error::NOLASTLINE, "{}(): Fix {} is not of style external", FNERR, id);
 
     fext->set_vector(idx, val);

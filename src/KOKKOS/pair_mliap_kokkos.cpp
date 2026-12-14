@@ -26,13 +26,24 @@
 #include "mliap_model_python_kokkos.h"
 #include "mliap_unified_kokkos.h"
 #endif
+#include "comm_kokkos.h"
 #include "error.h"
 #include "neigh_request.h"
 #include "lammps.h"
 #include "kokkos.h"
 #include "pointers.h"
 
+#include <climits>
+#include <type_traits>
+
 using namespace LAMMPS_NS;
+
+namespace {
+// true for the instance that runs on the GPU in a KOKKOS GPU build
+template <class DeviceType>
+constexpr bool is_device_instance =
+    std::is_same_v<DeviceType, LMPDeviceType> && !std::is_same_v<LMPDeviceType, LMPHostType>;
+}    // namespace
 
 /* ---------------------------------------------------------------------- */
 
@@ -86,7 +97,7 @@ void PairMLIAPKokkos<DeviceType>::compute(int eflag, int vflag)
 
   ev_init(eflag, vflag, 0);
   if (eflag_atom) {
-    if ((int)k_eatom.h_view.extent(0) < maxeatom) {
+    if ((int)k_eatom.view_host().extent(0) < maxeatom) {
       memoryKK->destroy_kokkos(k_eatom,eatom);
       memoryKK->create_kokkos(k_eatom,eatom,maxeatom,"pair:eatom");
     } else {
@@ -97,9 +108,9 @@ void PairMLIAPKokkos<DeviceType>::compute(int eflag, int vflag)
   }
 
   if (vflag_atom) {
-    if ((int)k_vatom.h_view.extent(0) < maxeatom) {
+    if ((int)k_vatom.view_host().extent(0) < maxvatom) {
       memoryKK->destroy_kokkos(k_vatom,vatom);
-      memoryKK->create_kokkos(k_vatom,vatom,maxeatom,6,"pair:eatom");
+      memoryKK->create_kokkos(k_vatom,vatom,maxvatom,6,"pair:vatom");
     } else {
       Kokkos::deep_copy(k_vatom.template view<DeviceType>(),0);
       k_vatom.modify<DeviceType>();
@@ -205,7 +216,7 @@ void PairMLIAPKokkos<DeviceType>::settings(int narg, char ** arg)
       if (model != nullptr) error->all(FLERR,"Illegal multiple pair_style mliap model definitions");
       if (descriptor != nullptr) error->all(FLERR,"Illegal multiple pair_style mliap descriptor definitions");
       if (iarg+2 > narg) utils::missing_cmd_args(FLERR, "pair_style mliap unified", error);
-      MLIAPBuildUnifiedKokkos_t<DeviceType> build = build_unified(arg[iarg+1], dynamic_cast<MLIAPDataKokkos<DeviceType>*>(data), lmp);
+      MLIAPBuildUnifiedKokkos_t<DeviceType> build = build_unified(arg[iarg+1], MLIAPDataKokkos<DeviceType>::cast(data), lmp);
       if (iarg+3 > narg) {
         ghostneigh = 0;
       } else {
@@ -257,8 +268,8 @@ void PairMLIAPKokkos<DeviceType>::coeff(int narg, char **arg) {
     else if (strcmp(elemname,"NULL") == 0) map[i] = -1;
     else error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
   }
-  k_map.modify<LMPHostType>();
-  k_map.sync<LMPDeviceType>();
+  k_map.modify_host();
+  k_map.sync_device();
 
   // clear setflag since coeff() called once with I,J = * *
 
@@ -276,8 +287,8 @@ void PairMLIAPKokkos<DeviceType>::coeff(int narg, char **arg) {
         setflag[i][j] = 1;
         count++;
       }
-  k_setflag.modify<LMPHostType>();
-  k_setflag.sync<LMPDeviceType>();
+  k_setflag.modify_host();
+  k_setflag.sync_device();
 
   if (count == 0) error->all(FLERR,"Incorrect args for pair coefficients" + utils::errorurl(21));
 
@@ -285,14 +296,14 @@ void PairMLIAPKokkos<DeviceType>::coeff(int narg, char **arg) {
   model->init();
   descriptor->init();
 
-  auto h_cutsq=k_cutsq.template view<LMPHostType>();
+  auto h_cutsq=k_cutsq.view_host();
   for (int itype=1; itype <= atom->ntypes; ++itype)
     for (int jtype=1; jtype <= atom->ntypes; ++jtype)
       // do not set cuts for NULL atoms
       if (map[itype] >= 0 && map[jtype] >= 0) {
         h_cutsq(itype,jtype) = descriptor->cutsq[map[itype]][map[jtype]];
       }
-  k_cutsq.modify<LMPHostType>();
+  k_cutsq.modify_host();
   k_cutsq.sync<DeviceType>();
   constexpr int gradgradflag = -1;
   delete data;
@@ -320,7 +331,7 @@ void PairMLIAPKokkos<DeviceType>::e_tally(MLIAPData* data)
     });
     k_eatom.modify<DeviceType>();
     // This sync has to be here for the hybrid pair type
-    k_eatom.sync<LMPHostType>();
+    k_eatom.sync_host();
   }
 }
 
@@ -335,6 +346,67 @@ void PairMLIAPKokkos<DeviceType>::init_style()
   request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
                            !std::is_same_v<DeviceType,LMPDeviceType>);
   request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
+}
+
+/* ---------------------------------------------------------------------- */
+
+/* ----------------------------------------------------------------------
+   The ML-IAP feature exchange of a device instance passes pointers to
+   device memory (from Torch or CuPy) and a vector length that is only
+   known at the time of the call.  The legacy (CommBrick) pair
+   communication packs through the host callbacks below into host buffers
+   that were sized in Comm::init() before that length was known.  KOKKOS
+   forces the legacy path with "pair/only on" and with "gpu/aware off" on
+   more than one MPI rank.  For a device instance, use the KOKKOS device
+   pair communication in these cases: it grows its buffers as needed and
+   stages only the MPI buffers through the host when GPU-aware MPI is off.
+   An explicit "comm/pair/forward host" or "no" (or the reverse keyword)
+   cannot work, since the data is in device memory, so stop with an error.
+   Host instances and the default (non-legacy) device path are unchanged.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+bool PairMLIAPKokkos<DeviceType>::device_route(bool forward)
+{
+  if constexpr (!is_device_instance<DeviceType>) {
+    return false;
+  } else {
+    const char *dir = forward ? "forward" : "reverse";
+    const int legacy =
+      forward ? lmp->kokkos->forward_pair_comm_legacy : lmp->kokkos->reverse_pair_comm_legacy;
+    if (!legacy) return false;
+    const int forced =
+      forward ? lmp->kokkos->forward_pair_comm_changed : lmp->kokkos->reverse_pair_comm_changed;
+    if (!forced)
+      error->all(FLERR, "Pair style mliap/kk on the GPU does not support package kokkos "
+                 "comm/pair/{} host or no, use comm/pair/{} device", dir, dir);
+    if (!dynamic_cast<CommKokkos *>(comm))
+      error->all(FLERR, "Pair style mliap/kk on the GPU with package kokkos pair/only on or "
+                 "gpu/aware off requires comm_style brick");
+    return true;
+  }
+}
+
+/* ----------------------------------------------------------------------
+   the device pointers come from Torch or CuPy, which may use a stream that
+   KOKKOS does not know about, so the routed exchange is enclosed by global
+   fences before the first read and after the last write.  The default
+   (non-legacy) path is unchanged: no extra copy, fence or transfer.
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+void PairMLIAPKokkos<DeviceType>::exchange_pair_comm(bool forward, bool routed)
+{
+  if (!routed) {
+    if (forward) comm->forward_comm(this);
+    else comm->reverse_comm(this);
+    return;
+  }
+  if constexpr (is_device_instance<DeviceType>) {
+    auto *commKK = static_cast<CommKokkos *>(comm);    // checked in device_route()
+    if (forward) commKK->forward_comm_device<DeviceType>(this);
+    else commKK->reverse_comm_device<DeviceType>(this);
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -355,11 +427,17 @@ int PairMLIAPKokkos<DeviceType>::forward_comm(CommType* copy_from_, CommType* co
   copy_from = copy_from_;
   comm_forward = vec_len=vl;
 
-  Kokkos::parallel_for((atom->nlocal+atom->nghost)*vl, KOKKOS_LAMBDA (int i) {
+  if ((vl < 0) || ((long long) (atom->nlocal + atom->nghost) * vl > (long long) INT_MAX))
+    error->one(FLERR, "ML-IAP forward exchange: invalid vector length {} for {} local and ghost "
+               "atoms", vl, atom->nlocal + atom->nghost);
+  const bool routed = device_route(true);
+  if (routed) Kokkos::fence("PairMLIAPKokkos::forward_comm: before exchange");
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,(atom->nlocal+atom->nghost)*vl), KOKKOS_LAMBDA (int i) {
     copy_to_[i] = copy_from_[i];
   });
   //call comm
-  comm->forward_comm(this);
+  exchange_pair_comm(true, routed);
+  if (routed) Kokkos::fence("PairMLIAPKokkos::forward_comm: after exchange");
 
   return 0;
 }
@@ -381,17 +459,23 @@ int PairMLIAPKokkos<DeviceType>::reverse_comm(CommType* copy_from_, CommType* co
   copy_from = copy_from_;
   comm_reverse = vec_len = vl;
 
-  Kokkos::parallel_for((atom->nlocal+atom->nghost)*vl, KOKKOS_LAMBDA (int i) {
+  if ((vl < 0) || ((long long) (atom->nlocal + atom->nghost) * vl > (long long) INT_MAX))
+    error->one(FLERR, "ML-IAP reverse exchange: invalid vector length {} for {} local and ghost "
+               "atoms", vl, atom->nlocal + atom->nghost);
+  const bool routed = device_route(false);
+  if (routed) Kokkos::fence("PairMLIAPKokkos::reverse_comm: before exchange");
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,(atom->nlocal+atom->nghost)*vl), KOKKOS_LAMBDA (int i) {
     copy_to_[i] = copy_from_[i]; // Copy inputs
   });
 
-  comm->reverse_comm(this);
+  exchange_pair_comm(false, routed);
 
   Kokkos::parallel_for(
-    Kokkos::RangePolicy<>( (atom->nlocal)*vl,(atom->nlocal + atom->nghost)*vl),
+    Kokkos::RangePolicy<DeviceType>( (atom->nlocal)*vl,(atom->nlocal + atom->nghost)*vl),
     KOKKOS_LAMBDA (int i) {
     copy_to_[i] = 0; //Zero out ghosts
   });
+  if (routed) Kokkos::fence("PairMLIAPKokkos::reverse_comm: after exchange");
 
   return 0;
 }
@@ -400,7 +484,7 @@ int PairMLIAPKokkos<DeviceType>::reverse_comm(CommType* copy_from_, CommType* co
 
 template <class DeviceType>
 int PairMLIAPKokkos<DeviceType>::pack_forward_comm_kokkos(
-    int nv, DAT::tdual_int_1d idx_v, DAT::tdual_xfloat_1d &fill, int int2,
+    int nv, DAT::tdual_int_1d idx_v, DAT::tdual_double_1d &fill, int int2,
     int *intp) {
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
@@ -419,18 +503,19 @@ int PairMLIAPKokkos<DeviceType>::pack_forward_comm_kokkos(
 template <class DeviceType>
 template <typename CommType>
 int PairMLIAPKokkos<DeviceType>::pack_forward_comm_kokkos(
-  int nv, DAT::tdual_int_1d idx_v, DAT::tdual_xfloat_1d &fill, int /*int2*/,
-  int */*intp*/, CommType *copy_to) {
+  int nv, DAT::tdual_int_1d idx_v, DAT::tdual_double_1d &fill, int /*int2*/,
+  int* /*intp*/, CommType *copy_to) {
   auto idx=idx_v.view<DeviceType>();
   auto val=fill.view<DeviceType>();
   int nf=vec_len;
   auto to=copy_to;
-  Kokkos::parallel_for(nv, KOKKOS_LAMBDA (int i) {
-    int gstart=idx(i)*nf;
-    int start=i*nf;
-    for (int j=0;j<nf;++j)
-      val(start++) = static_cast<double>(to[gstart++]);
-  });
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nv*nf), KOKKOS_LAMBDA (int start) {
+      const int i = start/nf;
+      const int gstart=idx(i)*nf;
+      const int j = start%nf;
+      val(start) = static_cast<double>(to[gstart+j]);
+    }
+  );
   return nv*nf;
 }
 
@@ -440,6 +525,8 @@ template<class DeviceType>
 int PairMLIAPKokkos<DeviceType>::pack_forward_comm(int nv, int* idx_v, double *fill,
                                                    int int2, int *intp)
 {
+  if constexpr (is_device_instance<DeviceType>)
+    error->one(FLERR, "Internal error: ML-IAP host communication called for data on the GPU");
   static bool first=true;
   if (first) {
     error->warning(FLERR,"PackForwardComm has only been tested on Kokkos devices");
@@ -474,7 +561,7 @@ int PairMLIAPKokkos<DeviceType>::pack_forward_comm(int nv, int* idx_v, double *f
 
 template <class DeviceType>
 void PairMLIAPKokkos<DeviceType>::unpack_forward_comm_kokkos(
-    int nv, int first_up, DAT::tdual_xfloat_1d &fill) {
+    int nv, int first_up, DAT::tdual_double_1d &fill) {
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
       return unpack_forward_comm_kokkos(nv,first_up,fill,std::get<float*>(copy_to));
@@ -491,17 +578,17 @@ void PairMLIAPKokkos<DeviceType>::unpack_forward_comm_kokkos(
 template <class DeviceType>
 template <typename CommType>
 void PairMLIAPKokkos<DeviceType>::unpack_forward_comm_kokkos(
-    int nv, int first_up, DAT::tdual_xfloat_1d &fill, CommType *copy_to) {
+    int nv, int first_up, DAT::tdual_double_1d &fill, CommType *copy_to) {
   auto val=fill.view<DeviceType>();
   int nf=vec_len;
-
-  Kokkos::parallel_for(nv, KOKKOS_LAMBDA (int i) {
-    int gstart=(first_up+i)*nf;
-    int start=i*nf;
-    for (int j=0;j<nf;++j) {
-      copy_to[gstart+j] = static_cast<CommType>(val(start+j));
+  auto to=copy_to;
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nv*nf), KOKKOS_LAMBDA (int start) {
+      const int i=start/nf;
+      const int gstart=(first_up+i)*nf;
+      const int j=start%nf;
+      to[gstart+j] = static_cast<CommType>(val(start));
     }
-  });
+  );
 }
 
 /* ---------------------------------------------------------------------- */
@@ -509,6 +596,8 @@ void PairMLIAPKokkos<DeviceType>::unpack_forward_comm_kokkos(
 template<class DeviceType>
 void PairMLIAPKokkos<DeviceType>::unpack_forward_comm(int nv, int first_up, double *fill)
 {
+  if constexpr (is_device_instance<DeviceType>)
+    error->one(FLERR, "Internal error: ML-IAP host communication called for data on the GPU");
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
       return unpack_forward_comm(nv,first_up,fill,std::get<float*>(copy_to));
@@ -535,7 +624,7 @@ void PairMLIAPKokkos<DeviceType>::unpack_forward_comm(
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-int PairMLIAPKokkos<DeviceType>::pack_reverse_comm_kokkos(int nv, int first_up, DAT::tdual_xfloat_1d &fill)
+int PairMLIAPKokkos<DeviceType>::pack_reverse_comm_kokkos(int nv, int first_up, DAT::tdual_double_1d &fill)
 {
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
@@ -553,17 +642,18 @@ int PairMLIAPKokkos<DeviceType>::pack_reverse_comm_kokkos(int nv, int first_up, 
 
 template<class DeviceType>
 template<typename CommType>
-int PairMLIAPKokkos<DeviceType>::pack_reverse_comm_kokkos(int nv, int first_up, DAT::tdual_xfloat_1d &fill, CommType *copy_to)
+int PairMLIAPKokkos<DeviceType>::pack_reverse_comm_kokkos(int nv, int first_up, DAT::tdual_double_1d &fill, CommType *copy_to)
 {
   int nf=vec_len;
   auto val=fill.view<DeviceType>();
-  Kokkos::parallel_for(nv, KOKKOS_LAMBDA (int i) {
-    int gstart=(first_up+i)*nf;
-    int start=i*nf;
-    for (int j=0;j<nf;++j) {
-      val(start++) = static_cast<double>(copy_to[gstart++]);
+  auto to=copy_to;
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nv*nf), KOKKOS_LAMBDA (int start) {
+      const int i = start/nf;
+      const int gstart=(first_up+i)*nf;
+      const int j = start%nf;
+      val(start) = static_cast<double>(to[gstart+j]);
     }
-  });
+  );
   return nv*nf;
 }
 /* ---------------------------------------------------------------------- */
@@ -571,6 +661,8 @@ int PairMLIAPKokkos<DeviceType>::pack_reverse_comm_kokkos(int nv, int first_up, 
 template<class DeviceType>
 int PairMLIAPKokkos<DeviceType>::pack_reverse_comm(int nv, int first_up, double *fill)
 {
+  if constexpr (is_device_instance<DeviceType>)
+    error->one(FLERR, "Internal error: ML-IAP host communication called for data on the GPU");
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
       return pack_reverse_comm(nv,first_up,fill,std::get<float*>(copy_to));
@@ -601,7 +693,7 @@ int PairMLIAPKokkos<DeviceType>::pack_reverse_comm(int nv, int first_up, double 
 /* ---------------------------------------------------------------------- */
 
 template<class DeviceType>
-void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int nv, DAT::tdual_int_1d idx_v, DAT::tdual_xfloat_1d &fill)
+void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int nv, DAT::tdual_int_1d idx_v, DAT::tdual_double_1d &fill)
 {
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
@@ -619,18 +711,19 @@ void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int nv, DAT::tdual_
 
 template<class DeviceType>
 template<typename CommType>
-void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int nv, DAT::tdual_int_1d idx_v, DAT::tdual_xfloat_1d &fill, CommType *copy_to)
+void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int nv, DAT::tdual_int_1d idx_v, DAT::tdual_double_1d &fill, CommType *copy_to)
 {
   int nf=vec_len;
   auto val=fill.view<DeviceType>();
   auto idx=idx_v.view<DeviceType>();
   auto to=copy_to;
-  Kokkos::parallel_for(nv, KOKKOS_LAMBDA (int i) {
-    int gstart=idx(i)*nf;
-    int start=i*nf;
-    for (int j=0;j<nf;++j)
-      to[gstart++] += static_cast<CommType>(val(start++));
-  });
+  Kokkos::parallel_for(Kokkos::RangePolicy<DeviceType>(0,nv*nf), KOKKOS_LAMBDA (int start) {
+      const int i = start/nf;
+      const int gstart=idx(i)*nf;
+      const int j=start%nf;
+      to[gstart+j] += static_cast<CommType>(val(start));
+    }
+  );
 }
 
 /* ---------------------------------------------------------------------- */
@@ -638,6 +731,8 @@ void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm_kokkos(int nv, DAT::tdual_
 template<class DeviceType>
 void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm(int nv, int *idx, double *fill)
 {
+  if constexpr (is_device_instance<DeviceType>)
+    error->one(FLERR, "Internal error: ML-IAP host communication called for data on the GPU");
   switch( comm_type ) {
     case COMM_TYPE::FLOAT:
       return unpack_reverse_comm(nv,idx,fill,std::get<float*>(copy_to));
@@ -663,6 +758,21 @@ void PairMLIAPKokkos<DeviceType>::unpack_reverse_comm(int nv, int *idx, double *
       copy_to[gstart++] += static_cast<CommType>(fill[start++]);
   }
 }
+
+/* ----------------------------------------------------------------------
+   convert a pointer to the base class into one to this class, nullptr if
+   it points to an instance of another class.  this must be done here,
+   where the class is explicitly instantiated: elsewhere the dynamic_cast
+   uses a hidden local copy of the type information with the C++ ABI of
+   macOS on arm64, so the linker warns about different visibility settings
+------------------------------------------------------------------------- */
+
+template<class DeviceType>
+PairMLIAPKokkos<DeviceType> *PairMLIAPKokkos<DeviceType>::cast(PairMLIAP *ptr)
+{
+  return dynamic_cast<PairMLIAPKokkos<DeviceType> *>(ptr);
+}
+
 namespace LAMMPS_NS {
 template class PairMLIAPKokkos<LMPDeviceType>;
 template int PairMLIAPKokkos<LMPDeviceType>::forward_comm<float>(float*,float*,const int);

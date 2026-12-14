@@ -123,6 +123,13 @@ the pairwise interactions have been computed.
 Style *lubricateU* requires monodisperse spherical particles; style
 *lubricateU/poly* allows for polydisperse spherical particles.
 
+.. versionchanged:: 30Sep2026-backport
+
+The squeeze and shear resistance functions of *lubricateU/poly* for
+particles of different size are the same as those of :doc:`pair_style
+lubricate/poly <pair_lubricate>`.  Results for particles of equal size
+are unchanged.
+
 If the suspension is sheared via the :doc:`fix deform <fix_deform>`
 command then the pair style uses the shear rate to adjust the
 hydrodynamic interactions accordingly. Volume changes due to fix

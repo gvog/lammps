@@ -175,6 +175,12 @@ void PairEDIP::compute(int eflag, int vflag)
     jlist = firstneigh[i];
     jnum = numneigh[i];
 
+    // the per-neighbor scratch arrays have a fixed size
+
+    if (jnum > leadDimInteractionList)
+      error->one(FLERR, "Pair style edip supports at most {} neighbors per atom; atom {} has {}",
+                 leadDimInteractionList, atom->tag[i], jnum);
+
     // pre-loop to compute environment coordination f(Z)
 
     for (int neighbor_j = 0; neighbor_j < jnum; neighbor_j++) {
@@ -465,8 +471,6 @@ void PairEDIP::compute(int eflag, int vflag)
 
 void PairEDIP::allocateGrids()
 {
-  int numGridPointsOneCutoffFunction;
-  int numGridPointsNotOneCutoffFunction;
   int numGridPointsCutoffFunction;
   int numGridPointsR;
   int numGridPointsRTotal;
@@ -483,7 +487,7 @@ void PairEDIP::allocateGrids()
   // tauFunctionGrid
 
   maxArgumentTauFunctionGrid = leadDimInteractionList;
-  numGridPointsTauFunctionGrid = (int) ((maxArgumentTauFunctionGrid) *GRIDDENSITY) + 2;
+  numGridPointsTauFunctionGrid = (int) (maxArgumentTauFunctionGrid * GRIDDENSITY) + 2;
 
   memory->create(tauFunctionGrid, numGridPointsTauFunctionGrid, "edip:tauFunctionGrid");
   memory->create(tauFunctionDerivedGrid, numGridPointsTauFunctionGrid,
@@ -493,22 +497,20 @@ void PairEDIP::allocateGrids()
 
   maxArgumentExpMinusBetaZeta_iZeta_i = leadDimInteractionList;
   numGridPointsExpMinusBetaZeta_iZeta_i =
-      (int) ((maxArgumentExpMinusBetaZeta_iZeta_i) *GRIDDENSITY) + 2;
+      (int) (maxArgumentExpMinusBetaZeta_iZeta_i * GRIDDENSITY) + 2;
   memory->create(expMinusBetaZeta_iZeta_iGrid, numGridPointsExpMinusBetaZeta_iZeta_i,
                  "edip:expMinusBetaZeta_iZeta_iGrid");
 
   // qFunctionGrid
 
   maxArgumentQFunctionGrid = leadDimInteractionList;
-  numGridPointsQFunctionGrid = (int) ((maxArgumentQFunctionGrid) *GRIDDENSITY) + 2;
+  numGridPointsQFunctionGrid = (int) (maxArgumentQFunctionGrid * GRIDDENSITY) + 2;
   memory->create(qFunctionGrid, numGridPointsQFunctionGrid, "edip:qFunctionGrid");
 
   // cutoffFunction
+  // looked up with the same index as pow2B, exp2B, and exp3B, so it needs as many grid points
 
-  numGridPointsOneCutoffFunction = (int) ((cutoffC - GRIDSTART) * GRIDDENSITY);
-  numGridPointsNotOneCutoffFunction = (int) ((cutoffA - cutoffC) * GRIDDENSITY);
-  numGridPointsCutoffFunction =
-      numGridPointsOneCutoffFunction + numGridPointsNotOneCutoffFunction + 2;
+  numGridPointsCutoffFunction = (int) ((cutoffA + leftLimitToZero - GRIDSTART) * GRIDDENSITY) + 2;
 
   memory->create(cutoffFunction, numGridPointsCutoffFunction, "edip:cutoffFunction");
   memory->create(cutoffFunctionDerived, numGridPointsCutoffFunction, "edip:cutoffFunctionDerived");
@@ -601,7 +603,6 @@ void PairEDIP::initGrids()
 {
   int l;
   int numGridPointsOneCutoffFunction;
-  int numGridPointsNotOneCutoffFunction;
   int numGridPointsCutoffFunction;
   int numGridPointsR;
   int numGridPointsQFunctionGrid;
@@ -625,7 +626,7 @@ void PairEDIP::initGrids()
 
   maxArgumentTauFunctionGrid = leadDimInteractionList;
 
-  numGridPointsTauFunctionGrid = (int) ((maxArgumentTauFunctionGrid) *GRIDDENSITY) + 2;
+  numGridPointsTauFunctionGrid = (int) (maxArgumentTauFunctionGrid * GRIDDENSITY) + 2;
 
   r = 0.0;
   deltaArgumentTauFunctionGrid = 1.0 / GRIDDENSITY;
@@ -641,7 +642,7 @@ void PairEDIP::initGrids()
   maxArgumentExpMinusBetaZeta_iZeta_i = leadDimInteractionList;
 
   numGridPointsExpMinusBetaZeta_iZeta_i =
-      (int) ((maxArgumentExpMinusBetaZeta_iZeta_i) *GRIDDENSITY) + 2;
+      (int) (maxArgumentExpMinusBetaZeta_iZeta_i * GRIDDENSITY) + 2;
 
   r = 0.0;
   deltaArgumentExpMinusBetaZeta_iZeta_i = 1.0 / GRIDDENSITY;
@@ -654,7 +655,7 @@ void PairEDIP::initGrids()
   // qFunctionGrid
 
   maxArgumentQFunctionGrid = leadDimInteractionList;
-  numGridPointsQFunctionGrid = (int) ((maxArgumentQFunctionGrid) *GRIDDENSITY) + 2;
+  numGridPointsQFunctionGrid = (int) (maxArgumentQFunctionGrid * GRIDDENSITY) + 2;
 
   r = 0.0;
   deltaArgumentQFunctionGrid = 1.0 / GRIDDENSITY;
@@ -665,11 +666,11 @@ void PairEDIP::initGrids()
   }
 
   // cutoffFunction
+  // looked up with the same index as pow2B, exp2B, and exp3B, so it needs as many grid points.
+  // it is 1 below cutoffC and 0 from cutoffA on, where the formula would diverge.
 
   numGridPointsOneCutoffFunction = (int) ((cutoffC - GRIDSTART) * GRIDDENSITY);
-  numGridPointsNotOneCutoffFunction = (int) ((cutoffA - cutoffC) * GRIDDENSITY);
-  numGridPointsCutoffFunction =
-      numGridPointsOneCutoffFunction + numGridPointsNotOneCutoffFunction + 2;
+  numGridPointsCutoffFunction = (int) ((cutoffA + leftLimitToZero - GRIDSTART) * GRIDDENSITY) + 2;
 
   r = GRIDSTART;
   deltaArgumentCutoffFunction = 1.0 / GRIDDENSITY;
@@ -681,12 +682,17 @@ void PairEDIP::initGrids()
   }
 
   for (l = numGridPointsOneCutoffFunction; l < numGridPointsCutoffFunction; l++) {
-    temp = (cutoffA - cutoffC) / (r - cutoffC);
-    temp3 = temp * temp * temp;
-    temp4 = temp3 * temp;
-    cutoffFunction[l] = exp(alpha / (1.0 - temp3));
-    cutoffFunctionDerived[l] = (-3 * alpha / (cutoffA - cutoffC)) *
-        (temp4 / ((1 - temp3) * (1 - temp3))) * exp(alpha / (1.0 - temp3));
+    if (r < cutoffA) {
+      temp = (cutoffA - cutoffC) / (r - cutoffC);
+      temp3 = temp * temp * temp;
+      temp4 = temp3 * temp;
+      cutoffFunction[l] = exp(alpha / (1.0 - temp3));
+      cutoffFunctionDerived[l] = (-3 * alpha / (cutoffA - cutoffC)) *
+          (temp4 / ((1 - temp3) * (1 - temp3))) * exp(alpha / (1.0 - temp3));
+    } else {
+      cutoffFunction[l] = 0.0;
+      cutoffFunctionDerived[l] = 0.0;
+    }
     r += deltaArgumentCutoffFunction;
   }
 

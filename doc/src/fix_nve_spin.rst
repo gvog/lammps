@@ -17,7 +17,7 @@ Syntax
   .. parsed-literal::
 
        *lattice* value = *moving* or *frozen*
-         moving = integrate both spin and atomic degress of freedom
+         moving = integrate both spin and atomic degrees of freedom
          frozen = integrate spins on a fixed lattice
 
 Examples
@@ -51,6 +51,15 @@ according to the implementation reported in :ref:`(Omelyan) <Omelyan1>`.
 A sectoring method enables this scheme for parallel calculations.
 The implementation of this sectoring algorithm is reported
 in :ref:`(Tranchida) <Tranchida1>`.
+
+In parallel runs, this LAMMPS version sets up the sectors only at the
+start of a run.  When the box or the sub-domains change during a run
+(e.g. with :doc:`fix deform <fix_deform>`, :doc:`fix npt <fix_nh>`, or
+:doc:`fix balance <fix_balance>`), the spins of interacting atoms on
+different MPI processes can be updated at the same time, which breaks
+the sequential update scheme.  A warning is printed in this case.  This
+is corrected in the LAMMPS development version and in feature releases
+after 13Nov2026.
 
 ----------
 

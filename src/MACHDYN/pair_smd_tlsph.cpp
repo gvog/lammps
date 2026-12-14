@@ -58,8 +58,8 @@ static constexpr double DETF_MAX = 2.0; // maximum tension deformation allowed
 
 /* ---------------------------------------------------------------------- */
 
-PairTlsph::PairTlsph(LAMMPS *lmp) :
-  Pair(lmp) {
+PairTlsph::PairTlsph(LAMMPS *lmp) : Pair(lmp), suffix(nullptr)
+{
 
   onerad_dynamic = onerad_frozen = maxrad_dynamic = maxrad_frozen = nullptr;
 
@@ -488,7 +488,7 @@ void PairTlsph::ComputeForces(int eflag, int vflag) {
       }
 
       if (periodic)
-        domain->minimum_image(FLERR, dx0(0), dx0(1), dx0(2));
+        domain->minimum_image_big(FLERR, dx0(0), dx0(1), dx0(2));
 
       // check that distance between i and j (in the reference config) is less than cutoff
       dx0 = x0j - x0i;
@@ -979,6 +979,9 @@ void PairTlsph::coeff(int narg, char **arg) {
     error->all(FLERR, "TLSPH coefficients can only be specified between particles of same type!");
 
   itype = utils::inumeric(FLERR, arg[0],false,lmp);
+  if ((itype < 1) || (itype > atom->ntypes))
+    error->all(FLERR, Error::ARGZERO,
+               "Invalid atom type {} in pair_coeff command for pair style smd/tlsph", itype);
 
 // set all eos, strength and failure models to inactive by default
   eos[itype] = EOS_NONE;

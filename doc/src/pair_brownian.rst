@@ -64,6 +64,15 @@ numbers for the thermostatting procedure.
 The *flagHI* and *flagVF* settings are optional.  Neither should be
 used, or both must be defined.
 
+.. versionchanged:: 30Sep2026-backport
+
+For *brownian/poly* the random force between two particles acts equal
+and opposite on both of them, so the pairwise Brownian forces conserve
+linear momentum.  The random numbers for a pair of particles depend only
+on their atom IDs, the timestep, and the *seed*, and thus not on the
+number of MPI processes or OpenMP threads.  The resistance functions are
+those of :doc:`pair_style lubricate/poly <pair_lubricate>`.
+
 ----------
 
 The following coefficients must be defined for each pair of atoms
@@ -122,10 +131,20 @@ LAMMPS was built with that package.  See the :doc:`Build package
 Only spherical monodisperse particles are allowed for pair_style
 brownian.
 
-Only spherical particles are allowed for pair_style brownian/poly.
+Only spherical particles are allowed for pair_style brownian/poly.  It
+requires atom IDs and :doc:`newton pair off <newton>`.
+
+.. versionchanged:: 30Sep2026
+
+The KOKKOS versions of these styles require a half neighbor list and will
+stop with an error if a full neighbor list is requested, as it is by default
+on a GPU.  A full list would visit each pair twice and draw independent
+random numbers each time, so the stochastic part of the pair force would no
+longer be equal and opposite.  Use *package kokkos neigh half* with these
+styles.
 
 These pair styles are only compatible with the following wall fixes:
-doc:`fix wall/lj93, fix wall/lj126, fix wall/lj1043, fix wall/colloid,
+:doc:`fix wall/lj93, fix wall/lj126, fix wall/lj1043, fix wall/colloid,
 fix wall/harmonic, fix wall/lepton, fix wall/morse, fix wall/table
 <fix_wall>`.
 

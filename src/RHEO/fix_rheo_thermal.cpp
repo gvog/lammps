@@ -128,7 +128,7 @@ FixRHEOThermal::FixRHEOThermal(LAMMPS *lmp, int narg, char **arg) :
           utils::missing_cmd_args(FLERR, "fix rheo/thermal specific/heat constant", error);
 
         double cv_one = utils::numeric(FLERR, arg[iarg + 3], false, lmp);
-        if (cv_one < 0.0) error->all(FLERR, "The specific heat must be positive");
+        if (cv_one <= 0.0) error->all(FLERR, "The specific heat must be greater than zero");
         iarg += 2;
 
         for (i = nlo; i <= nhi; i++) {
@@ -249,7 +249,7 @@ int FixRHEOThermal::setmask()
 void FixRHEOThermal::init()
 {
   auto fixes = modify->get_fix_by_style("^rheo$");
-  if (fixes.size() == 0) error->all(FLERR, "Need to define fix rheo to use fix rheo/viscosity");
+  if (fixes.empty()) error->all(FLERR, "Need to define fix rheo to use fix rheo/thermal");
   fix_rheo = dynamic_cast<FixRHEO *>(fixes[0]);
   cut_kernel = fix_rheo->cut;
 
@@ -282,7 +282,7 @@ void FixRHEOThermal::init()
     if (force->special_lj[0] != 1.0 || force->special_lj[1] != 1.0 || force->special_lj[2] != 1.0 ||
         force->special_lj[3] != 1.0) {
       auto fixes = modify->get_fix_by_style("UPDATE_SPECIAL_BONDS");
-      if (fixes.size() == 0)
+      if (fixes.empty())
         error->all(FLERR,
                    "Without fix update/special/bonds, reactive bond generation in fix rheo/thermal "
                    "requires special weights of 1.0");
@@ -294,7 +294,8 @@ void FixRHEOThermal::init()
 
     // need a half neighbor list, built only when particles freeze
     auto *req = neighbor->add_request(this, NeighConst::REQ_OCCASIONAL);
-    req->set_cutoff(cut_kernel);
+
+    req->set_cutoff_fixed(cut_kernel);
 
     // find instances of bond history to delete/shift data
     histories = modify->get_fix_by_style("BOND_HISTORY");
@@ -359,6 +360,10 @@ void FixRHEOThermal::post_integrate()
   double *heatflow = atom->heatflow;
   int *type = atom->type;
 
+  double imass;
+  double *rmass = atom->rmass;
+  double *mass = atom->mass;
+
   int n_melt = 0;
   int n_freeze = 0;
 
@@ -367,9 +372,12 @@ void FixRHEOThermal::post_integrate()
     if (status[i] & STATUS_NO_INTEGRATION) continue;
 
     itype = type[i];
+    if (rmass) imass = rmass[i];
+    else imass = mass[itype];
+
     cvi = calc_cv(itype);
     energy[i] += dth * heatflow[i];
-    temperature[i] = energy[i] / cvi;
+    temperature[i] = energy[i] / (imass * cvi);
 
     if (Tc_style[itype] != NONE) {
       Ti = temperature[i];
@@ -377,7 +385,7 @@ void FixRHEOThermal::post_integrate()
 
       if (L_style[itype] != NONE) {
         Li = calc_L(itype);
-        if (Ti > Tci) Ti = MAX(Tci, (energy[i] - Li) / cvi);
+        if (Ti > Tci) Ti = MAX(Tci, (energy[i] / imass - Li) / cvi);
         temperature[i] = Ti;
       }
 
@@ -461,18 +469,26 @@ void FixRHEOThermal::post_neighbor()
 
 void FixRHEOThermal::pre_force(int /*vflag*/)
 {
+  int i, itype;
   double cvi, Tci, Ti, Li;
 
   double *energy = atom->esph;
   double *temperature = atom->temperature;
   int *type = atom->type;
+
+  double imass;
+  double *rmass = atom->rmass;
+  double *mass = atom->mass;
+
   int nall = atom->nlocal + atom->nghost;
 
   // Calculate temperature
-  for (int i = 0; i < nall; i++) {
-    int itype = type[i];
+  for (i = 0; i < nall; i++) {
+    itype = type[i];
+    if (rmass) imass = rmass[i];
+    else imass = mass[itype];
     cvi = calc_cv(itype);
-    temperature[i] = energy[i] / cvi;
+    temperature[i] = energy[i] / (imass * cvi);
 
     if (Tc_style[itype] != NONE) {
       Ti = temperature[i];
@@ -480,7 +496,7 @@ void FixRHEOThermal::pre_force(int /*vflag*/)
 
       if (L_style[itype] != NONE) {
         Li = calc_L(itype);
-        if (Ti > Tci) Ti = MAX(Tci, (energy[i] - Li) / cvi);
+        if (Ti > Tci) Ti = MAX(Tci, (energy[i] / imass - Li) / cvi);
         temperature[i] = Ti;
       }
     }
