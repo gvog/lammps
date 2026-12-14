@@ -165,13 +165,13 @@ void ImproperRingKokkos<DeviceType>::operator()(TagImproperRingCompute<NEWTON_BO
   const KK_FLOAT vb3y = x(i4,1) - x(i3,1);
   const KK_FLOAT vb3z = x(i4,2) - x(i3,2);
 
-  // three angle combinations: at1-at2-at3
+  // three angle combinations: at1-at2-at3 (i2 is the middle atom of all three)
   // icomb 0: i1-i2-i4
   // icomb 1: i1-i2-i3
-  // icomb 2: i4-i2-i3
-  const int at1[3] = {i1, i1, i4};
+  // icomb 2: i3-i2-i4
+  const int at1[3] = {i1, i1, i3};
   const int at2[3] = {i2, i2, i2};
-  const int at3[3] = {i4, i3, i3};
+  const int at3[3] = {i4, i3, i4};
 
   KK_FLOAT bvec1x[3],bvec1y[3],bvec1z[3];
   KK_FLOAT bvec2x[3],bvec2y[3],bvec2z[3];
@@ -180,19 +180,23 @@ void ImproperRingKokkos<DeviceType>::operator()(TagImproperRingCompute<NEWTON_BO
   KK_FLOAT angle_summer = static_cast<KK_FLOAT>(0.0);
   const KK_FLOAT chi_type = d_chi[type];
 
+  // NOTE: both bond vectors point away from the middle atom, so the cosine
+  // computed here is that of the interior angle at the middle atom and
+  // bvec1n/bvec2n hold SQUARED norms.  This must stay identical to
+  // ImproperRing::compute().
   for (int icomb = 0; icomb < 3; icomb++) {
-    bvec1x[icomb] = x(at2[icomb],0) - x(at1[icomb],0);
-    bvec1y[icomb] = x(at2[icomb],1) - x(at1[icomb],1);
-    bvec1z[icomb] = x(at2[icomb],2) - x(at1[icomb],2);
-    bvec1n[icomb] = Kokkos::sqrt(bvec1x[icomb]*bvec1x[icomb] + bvec1y[icomb]*bvec1y[icomb] + bvec1z[icomb]*bvec1z[icomb]);
+    bvec1x[icomb] = x(at1[icomb],0) - x(at2[icomb],0);
+    bvec1y[icomb] = x(at1[icomb],1) - x(at2[icomb],1);
+    bvec1z[icomb] = x(at1[icomb],2) - x(at2[icomb],2);
+    bvec1n[icomb] = bvec1x[icomb]*bvec1x[icomb] + bvec1y[icomb]*bvec1y[icomb] + bvec1z[icomb]*bvec1z[icomb];
 
     bvec2x[icomb] = x(at3[icomb],0) - x(at2[icomb],0);
     bvec2y[icomb] = x(at3[icomb],1) - x(at2[icomb],1);
     bvec2z[icomb] = x(at3[icomb],2) - x(at2[icomb],2);
-    bvec2n[icomb] = Kokkos::sqrt(bvec2x[icomb]*bvec2x[icomb] + bvec2y[icomb]*bvec2y[icomb] + bvec2z[icomb]*bvec2z[icomb]);
+    bvec2n[icomb] = bvec2x[icomb]*bvec2x[icomb] + bvec2y[icomb]*bvec2y[icomb] + bvec2z[icomb]*bvec2z[icomb];
 
-    bend_angle[icomb] = (bvec2x[icomb]*bvec1x[icomb] + bvec2y[icomb]*bvec1y[icomb] + bvec2z[icomb]*bvec1z[icomb]);
-    bend_angle[icomb] /= (bvec1n[icomb] * bvec2n[icomb]);
+    const KK_FLOAT bvec_dot = bvec2x[icomb]*bvec1x[icomb] + bvec2y[icomb]*bvec1y[icomb] + bvec2z[icomb]*bvec1z[icomb];
+    bend_angle[icomb] = bvec_dot / Kokkos::sqrt(bvec1n[icomb] * bvec2n[icomb]);
     if (bend_angle[icomb] >  static_cast<KK_FLOAT>(1.0)) bend_angle[icomb] -= static_cast<KK_FLOAT>(SMALL);
     if (bend_angle[icomb] < static_cast<KK_FLOAT>(-1.0)) bend_angle[icomb] += static_cast<KK_FLOAT>(SMALL);
 
@@ -214,60 +218,55 @@ void ImproperRingKokkos<DeviceType>::operator()(TagImproperRingCompute<NEWTON_BO
   f4[0] = static_cast<KK_FLOAT>(0.0); f4[1] = static_cast<KK_FLOAT>(0.0); f4[2] = static_cast<KK_FLOAT>(0.0);
 
   for (int icomb = 0; icomb < 3; icomb++) {
-    const KK_FLOAT cjiji = bvec1n[icomb]*bvec1n[icomb];
-    const KK_FLOAT ckjkj = bvec2n[icomb]*bvec2n[icomb];
-    const KK_FLOAT ckjji = bvec2x[icomb]*bvec1x[icomb] + bvec2y[icomb]*bvec1y[icomb] + bvec2z[icomb]*bvec1z[icomb];
+    // derivative of the cosine of the angle with respect to the positions,
+    // multiplied by the derivative of the potential (identical to ImproperRing::compute())
+    const KK_FLOAT cal_Dtilde = bvec1n[icomb] * bvec2n[icomb];
+    const KK_FLOAT inv_cal_Dtilde = static_cast<KK_FLOAT>(1.0) / cal_Dtilde;
+    const KK_FLOAT inv_cal_D = Kokkos::sqrt(inv_cal_Dtilde);
+    const KK_FLOAT pref = inv_cal_Dtilde * bend_angle[icomb];
 
-    const KK_FLOAT cfact1 = angfac / Kokkos::sqrt(ckjkj * cjiji);
-    const KK_FLOAT cfact2 = ckjji / ckjkj;
-    const KK_FLOAT cfact3 = ckjji / cjiji;
+    // force on the first atom of the angle
+    const KK_FLOAT fix = -angfac * (inv_cal_D*bvec2x[icomb] - pref*bvec2n[icomb]*bvec1x[icomb]);
+    const KK_FLOAT fiy = -angfac * (inv_cal_D*bvec2y[icomb] - pref*bvec2n[icomb]*bvec1y[icomb]);
+    const KK_FLOAT fiz = -angfac * (inv_cal_D*bvec2z[icomb] - pref*bvec2n[icomb]*bvec1z[icomb]);
 
-    const KK_FLOAT fkx = cfact2*bvec2x[icomb] - bvec1x[icomb];
-    const KK_FLOAT fky = cfact2*bvec2y[icomb] - bvec1y[icomb];
-    const KK_FLOAT fkz = cfact2*bvec2z[icomb] - bvec1z[icomb];
+    // force on the third atom of the angle
+    const KK_FLOAT fkx = -angfac * (inv_cal_D*bvec1x[icomb] - pref*bvec1n[icomb]*bvec2x[icomb]);
+    const KK_FLOAT fky = -angfac * (inv_cal_D*bvec1y[icomb] - pref*bvec1n[icomb]*bvec2y[icomb]);
+    const KK_FLOAT fkz = -angfac * (inv_cal_D*bvec1z[icomb] - pref*bvec1n[icomb]*bvec2z[icomb]);
 
-    const KK_FLOAT fix = bvec2x[icomb] - cfact3*bvec1x[icomb];
-    const KK_FLOAT fiy = bvec2y[icomb] - cfact3*bvec1y[icomb];
-    const KK_FLOAT fiz = bvec2z[icomb] - cfact3*bvec1z[icomb];
+    // force on the middle atom of the angle
+    const KK_FLOAT fjx = -(fix + fkx);
+    const KK_FLOAT fjy = -(fiy + fky);
+    const KK_FLOAT fjz = -(fiz + fkz);
 
-    const KK_FLOAT fjx = -fix - fkx;
-    const KK_FLOAT fjy = -fiy - fky;
-    const KK_FLOAT fjz = -fiz - fkz;
+    if (at1[icomb] == i1)       { f1[0] += fix; f1[1] += fiy; f1[2] += fiz; }
+    else if (at2[icomb] == i1)  { f1[0] += fjx; f1[1] += fjy; f1[2] += fjz; }
+    else if (at3[icomb] == i1)  { f1[0] += fkx; f1[1] += fky; f1[2] += fkz; }
 
-    const KK_FLOAT fix_s = cfact1*fix;
-    const KK_FLOAT fiy_s = cfact1*fiy;
-    const KK_FLOAT fiz_s = cfact1*fiz;
-    const KK_FLOAT fkx_s = cfact1*fkx;
-    const KK_FLOAT fky_s = cfact1*fky;
-    const KK_FLOAT fkz_s = cfact1*fkz;
+    if (at1[icomb] == i3)       { f3[0] += fix; f3[1] += fiy; f3[2] += fiz; }
+    else if (at2[icomb] == i3)  { f3[0] += fjx; f3[1] += fjy; f3[2] += fjz; }
+    else if (at3[icomb] == i3)  { f3[0] += fkx; f3[1] += fky; f3[2] += fkz; }
 
-    if (at1[icomb] == i1)       { f1[0] += cfact1*fix; f1[1] += cfact1*fiy; f1[2] += cfact1*fiz; }
-    else if (at2[icomb] == i1)  { f1[0] += cfact1*fjx; f1[1] += cfact1*fjy; f1[2] += cfact1*fjz; }
-    else if (at3[icomb] == i1)  { f1[0] += cfact1*fkx; f1[1] += cfact1*fky; f1[2] += cfact1*fkz; }
-
-    if (at1[icomb] == i3)       { f3[0] += cfact1*fix; f3[1] += cfact1*fiy; f3[2] += cfact1*fiz; }
-    else if (at2[icomb] == i3)  { f3[0] += cfact1*fjx; f3[1] += cfact1*fjy; f3[2] += cfact1*fjz; }
-    else if (at3[icomb] == i3)  { f3[0] += cfact1*fkx; f3[1] += cfact1*fky; f3[2] += cfact1*fkz; }
-
-    if (at1[icomb] == i4)       { f4[0] += cfact1*fix; f4[1] += cfact1*fiy; f4[2] += cfact1*fiz; }
-    else if (at2[icomb] == i4)  { f4[0] += cfact1*fjx; f4[1] += cfact1*fjy; f4[2] += cfact1*fjz; }
-    else if (at3[icomb] == i4)  { f4[0] += cfact1*fkx; f4[1] += cfact1*fky; f4[2] += cfact1*fkz; }
+    if (at1[icomb] == i4)       { f4[0] += fix; f4[1] += fiy; f4[2] += fiz; }
+    else if (at2[icomb] == i4)  { f4[0] += fjx; f4[1] += fjy; f4[2] += fjz; }
+    else if (at3[icomb] == i4)  { f4[0] += fkx; f4[1] += fky; f4[2] += fkz; }
 
     // also apply to i2 (atom index at2[icomb] == i2 always)
     if (NEWTON_BOND || i2 < nlocal) {
-      f(i2,0) += static_cast<KK_ACC_FLOAT>(cfact1*fjx);
-      f(i2,1) += static_cast<KK_ACC_FLOAT>(cfact1*fjy);
-      f(i2,2) += static_cast<KK_ACC_FLOAT>(cfact1*fjz);
+      f(i2,0) += static_cast<KK_ACC_FLOAT>(fjx);
+      f(i2,1) += static_cast<KK_ACC_FLOAT>(fjy);
+      f(i2,2) += static_cast<KK_ACC_FLOAT>(fjz);
     }
     if (NEWTON_BOND || at1[icomb] < nlocal) {
-      f(at1[icomb],0) += static_cast<KK_ACC_FLOAT>(fix_s);
-      f(at1[icomb],1) += static_cast<KK_ACC_FLOAT>(fiy_s);
-      f(at1[icomb],2) += static_cast<KK_ACC_FLOAT>(fiz_s);
+      f(at1[icomb],0) += static_cast<KK_ACC_FLOAT>(fix);
+      f(at1[icomb],1) += static_cast<KK_ACC_FLOAT>(fiy);
+      f(at1[icomb],2) += static_cast<KK_ACC_FLOAT>(fiz);
     }
     if (NEWTON_BOND || at3[icomb] < nlocal) {
-      f(at3[icomb],0) += static_cast<KK_ACC_FLOAT>(fkx_s);
-      f(at3[icomb],1) += static_cast<KK_ACC_FLOAT>(fky_s);
-      f(at3[icomb],2) += static_cast<KK_ACC_FLOAT>(fkz_s);
+      f(at3[icomb],0) += static_cast<KK_ACC_FLOAT>(fkx);
+      f(at3[icomb],1) += static_cast<KK_ACC_FLOAT>(fky);
+      f(at3[icomb],2) += static_cast<KK_ACC_FLOAT>(fkz);
     }
   }
 
