@@ -20,7 +20,7 @@ Examples
 .. code-block:: LAMMPS
 
    improper_style ring
-   improper_coeff 1 8000 70.5
+   improper_coeff 1 8000 109.5
 
 Description
 """""""""""
@@ -43,6 +43,18 @@ by the :doc:`read_data <read_data>` command) are ordered i,j,k,l then
 :math:`\theta_{ijl}` is the angle between atoms i,j and l,
 :math:`\theta_{ijk}` is the angle between atoms i,j and k,
 :math:`\theta_{kjl}` is the angle between atoms j,k, and l.
+
+.. versionchanged:: TBD
+
+The angle :math:`\theta` in each of the three terms is the interior
+angle at the central atom j, that is, the angle between the two bond
+vectors that point from atom j to the two other atoms of that term.
+For a tetrahedral center such as a methine carbon :math:`\theta_0` is
+therefore about 109.5 degrees.  Earlier versions used the angle between
+consecutive bond vectors, for which a tetrahedral center corresponds to
+a :math:`\theta_0` of about 70.5 degrees.  Coefficients determined for
+that convention must be converted via
+:math:`\theta_0 \to 180^\circ - \theta_0`.
 
 The "ring" improper style implements the improper potential introduced
 by Destree et al., in Equation (9) of :ref:`(Destree) <Destree>`.  This
