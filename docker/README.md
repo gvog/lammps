@@ -9,10 +9,13 @@ and distribution packages.
 ## Quick start
 
 ```bash
-git clone https://github.com/gvog/lammps.git && cd lammps
+git clone --branch stable https://github.com/gvog/lammps.git && cd lammps
 docker/build.sh serial            # or: mpi | openmp | gpu | devel | all
 docker run --rm lammps-fork:serial lmp -h
 ```
+
+The `docker/` folder is on the `stable` branch. The repository's default branch
+is `develop`, which does not have it, so a plain `git clone` is not enough.
 
 Requirements: Docker 23 or newer (BuildKit is its default builder). For the `gpu` image the
 *host* also needs an NVIDIA driver and the
@@ -199,6 +202,7 @@ without the original conversation.
 | `openmp` | Debian 12, arm64 | passed |
 | `mpi` | Debian 13 (OpenMPI 5.0.7), arm64 | passed, no warnings with 4 ranks |
 | `gpu` | CUDA 12.6.3, RTX 5000 Ada, driver 580, x86_64 | 9 checks passed |
+| `serial`, `mpi`, `openmp` (and `gpu` on x86_64) built from a fresh `git clone --branch stable` of the fork (commit 68b390c) | arm64 (Apple M2 Max) and x86_64 with the RTX 5000 Ada | all passed (3, 4, 7 and 9 checks); the revision label holds the commit |
 
 On the GPU the `examples/melt` run (250 steps) matches the CPU in every printed
 digit, with 1 and with 2 MPI ranks sharing the card (0.075 s against 0.225 s on
@@ -220,13 +224,10 @@ tests.
 | NVIDIA banner mixed into `lmp` output | `ENTRYPOINT []` |
 | macOS native build: OpenMP link error | Apple clang needs Homebrew `libomp` passed explicitly (see `easy_build.sh`) |
 | macOS bash 3.2 and `set -u` with an empty array | use `${arr[@]+"${arr[@]}"}` |
+| `git clone` of the fork has no `docker/` folder | the default branch is `develop`; `docker/` is on `stable`, so the quick start uses `--branch stable` |
 
 ### Not done yet
 
-* **Test from a real `git clone`.** Everything was tested on a copy of the working
-  tree (no `.git`, so the revision label reads `unknown`). Once `docker/` is
-  committed and pushed, clone the fork on a clean machine and run
-  `docker/build.sh all && docker/smoke-test.sh serial` (and so on).
 * **Other GPUs, drivers and CUDA versions.** Only the RTX 5000 Ada with driver 580
   and CUDA 12.6.3 was tried. Other GPUs should work through the all-architecture
   build; older drivers need a lower `CUDA_VERSION`.
