@@ -1,0 +1,18 @@
+# Regression check of improper_style ring (and its /omp and /kk variants).
+#
+# Same system and coefficients as unittest/force-styles/tests/improper-ring.yaml;
+# the energy printed below must equal that file's  init_energy: 31535.23771704055
+# Used by docker/smoke-test.sh with the repository mounted at /repo.  The
+# accelerated variant is chosen on the command line (-sf omp, -sf kk, ...).
+
+variable input_dir index /repo/unittest/force-styles/tests
+include ${input_dir}/in.fourmol
+
+improper_style ring
+improper_coeff 1 75.0  59.8
+improper_coeff 2 45.0 120.5
+
+thermo_style custom step eimp
+thermo_modify format float %.14g
+run 0 post no
+info system

@@ -1,0 +1,15 @@
+# Allow-list build context for docker/Dockerfile: only what compiling LAMMPS
+# needs is sent to the Docker daemon (not .git, examples, doc, old builds ...).
+*
+!cmake
+!src
+!lib
+!potentials
+!python
+!bench
+!doc/lammps.1
+!docker/lammps-cmake.sh
+
+# stray build products from an earlier in-tree (legacy make) build
+**/*.o
+**/*.a
