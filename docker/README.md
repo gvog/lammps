@@ -1,10 +1,11 @@
 # LAMMPS container images
 
 Build ready-to-use LAMMPS images (serial, MPI, OpenMP, GPU/CUDA) from this
-repository on Ubuntu or Debian. The libraries come from the container, so the
-result does not depend on what is installed on the host. The build uses the
-source of the checkout you are in; nothing is downloaded except the base image
-and distribution packages.
+repository. All images are built on Ubuntu 24.04, so they share one set of
+libraries (and one Open MPI version, 4.1.6). The libraries come from the
+container, so the result does not depend on what is installed on the host. The
+build uses the source of the checkout you are in; nothing is downloaded except
+the base image and distribution packages.
 
 ## Quick start
 
@@ -33,8 +34,13 @@ Images are tagged `lammps-fork:<variant>` (change the name with `LAMMPS_IMAGE`).
 | `gpu`    | MPI + OpenMP + GPU package (CUDA, double precision, kernels for all GPU architectures) | - / 943 MB |
 | `devel`  | the CPU toolchain only (compilers, CMake, FFTW, MPI) - no LAMMPS | 691 MB / - |
 
-\* Measured with the Ubuntu 24.04 base. The x86_64 MPI image is larger because
-Ubuntu's `openmpi-bin` pulls in more fabric libraries there.
+\* The x86_64 MPI image is larger because Ubuntu's `openmpi-bin` pulls in more
+fabric libraries there.
+
+Every image is Ubuntu 24.04. The `gpu` image starts from NVIDIA's CUDA image,
+which is also Ubuntu 24.04 but a slightly older point release (24.04.1 instead
+of 24.04.5, with CUDA 12.6.3); it uses the same package repositories and the same
+Open MPI.
 
 All LAMMPS images contain the packages `KSPACE MOLECULE EXTRA-MOLECULE REACTION`
 (plus `OPENMP`/`KOKKOS`/`GPU` where stated). Add more with `LAMMPS_PACKAGES`
@@ -87,7 +93,7 @@ Set environment variables for `docker/build.sh` (or pass `--build-arg` to
 
 | Variable | Meaning | Default |
 |----------|---------|---------|
-| `BASE_IMAGE` | Ubuntu or Debian base of the CPU images (`serial`, `mpi`, `openmp`, `devel`), e.g. `debian:12`, `debian:13`. The `gpu` image always uses NVIDIA's Ubuntu based CUDA image | `ubuntu:24.04` |
+| `BASE_IMAGE` | base of the CPU images (`serial`, `mpi`, `openmp`, `devel`). Keep the default for a uniform set of images. Debian (`debian:12`, `debian:13`) also builds, but is an unsupported option: it was only checked on arm64, and Debian 13 brings Open MPI 5 instead of 4. The `gpu` image always uses NVIDIA's Ubuntu 24.04 based CUDA image | `ubuntu:24.04` |
 | `LAMMPS_PACKAGES` | space separated package list, e.g. `"KSPACE MOLECULE RIGID"` | `KSPACE MOLECULE EXTRA-MOLECULE REACTION` |
 | `EXTRA_CMAKE_ARGS` | more CMake flags | |
 | `WITH_KOKKOS_OPENMP` | `no` leaves KOKKOS out of the `openmp` image (faster build) | `yes` |
@@ -100,7 +106,7 @@ Set environment variables for `docker/build.sh` (or pass `--build-arg` to
 | `DOCKER_BUILD_ARGS` | extra `docker build` options, e.g. `--no-cache` | |
 
 ```bash
-BASE_IMAGE=debian:13 LAMMPS_IMAGE=lammps-debian docker/build.sh mpi
+LAMMPS_IMAGE=my-lammps docker/build.sh mpi           # another image name
 GPU_MULTIARCH=no GPU_ARCH=sm_89 docker/build.sh gpu
 LAMMPS_PACKAGES="KSPACE MOLECULE EXTRA-MOLECULE REACTION RIGID MANYBODY" docker/build.sh all
 ```
@@ -123,14 +129,14 @@ docker run --rm -it -v "$PWD":/src:ro lammps-fork:devel bash
 | Image | Platform |
 |-------|----------|
 | `serial`, `mpi`, `openmp` on Ubuntu 24.04 | arm64 (Apple M2 Max) and x86_64 |
-| `openmp` on Debian 12 | arm64 |
-| `mpi` on Debian 13 (OpenMPI 5.0.7) | arm64 |
 | `gpu` (CUDA 12.6.3, Ubuntu 24.04) | x86_64, NVIDIA RTX 5000 Ada, driver 580 |
 
 On that GPU the full `examples/melt` run (250 steps) gives thermo output
 identical to the CPU in every printed digit, with 1 rank and with 2 MPI ranks
-sharing the card. Not tested: other GPU models, other drivers or CUDA versions,
-Debian-based CPU images on x86_64.
+sharing the card. Not tested: other GPU models, other drivers or CUDA versions.
+
+Optional Debian bases (unsupported, see `BASE_IMAGE`) also passed on arm64:
+`openmp` on Debian 12 and `mpi` on Debian 13 (Open MPI 5.0.7).
 
 ## Notes
 
@@ -147,7 +153,7 @@ Debian-based CPU images on x86_64.
 
 ## Progress log
 
-Status as of 2026-12-15. This section records how the container setup came
+Status as of 2026-12-16. This section records how the container setup came
 about, what was verified and what is still open, so that work can be resumed
 without the original conversation.
 
@@ -180,8 +186,11 @@ without the original conversation.
   image contains exactly the source you are looking at.
 * **Slim, distribution-independent runtime images.** The build script lists the
   shared libraries the executable needs (`ldd`, then `dpkg-query -S`) and the
-  runtime stage installs only those packages. The same Dockerfile therefore works
-  on Ubuntu and Debian bases.
+  runtime stage installs only those packages. This is why the same Dockerfile
+  also builds on a Debian base, although all images use Ubuntu 24.04.
+* **One operating system for all images** (2026-12-16): every image is Ubuntu 24.04,
+  so the libraries and the Open MPI version (4.1.6) are the same everywhere.
+  The Debian bases that were tried earlier were portability checks only.
 * **Generic binaries** (no `-march=native`), so an image runs on any CPU of its
   architecture. Containers run as the unprivileged user `lammps` in `/work`.
 * **GPU image.** Built in `nvidia/cuda:<ver>-devel-ubuntu<ver>`, run from the much
@@ -199,8 +208,8 @@ without the original conversation.
 | `serial` | Ubuntu 24.04, arm64 and x86_64 | 3 checks passed |
 | `mpi` | Ubuntu 24.04, arm64 and x86_64 | 4 checks passed |
 | `openmp` | Ubuntu 24.04, arm64 and x86_64 | 7 checks passed: `ring`, `ring/omp`, `ring/kk` all give 31535.23771704055 |
-| `openmp` | Debian 12, arm64 | passed |
-| `mpi` | Debian 13 (OpenMPI 5.0.7), arm64 | passed, no warnings with 4 ranks |
+| `openmp` | Debian 12, arm64 (optional base, unsupported) | passed |
+| `mpi` | Debian 13 (Open MPI 5.0.7), arm64 (optional base, unsupported) | passed, no warnings with 4 ranks |
 | `gpu` | CUDA 12.6.3, RTX 5000 Ada, driver 580, x86_64 | 9 checks passed |
 | `serial`, `mpi`, `openmp` (and `gpu` on x86_64) built from a fresh `git clone --branch stable` of the fork (commit 68b390c) | arm64 (Apple M2 Max) and x86_64 with the RTX 5000 Ada | all passed (3, 4, 7 and 9 checks); the revision label holds the commit |
 
@@ -231,7 +240,6 @@ tests.
 * **Other GPUs, drivers and CUDA versions.** Only the RTX 5000 Ada with driver 580
   and CUDA 12.6.3 was tried. Other GPUs should work through the all-architecture
   build; older drivers need a lower `CUDA_VERSION`.
-* **Debian-based CPU images on x86_64** (Debian was checked on arm64 only).
 * **KOKKOS with the CUDA backend** as a fifth image (needs `nvcc_wrapper` and gcc).
 * **Not included:** the Python module, the LAMMPS tools, a documentation build.
 * **Native build scripts.** The edits to `easy_build.sh` (OpenMP, KOKKOS and the
