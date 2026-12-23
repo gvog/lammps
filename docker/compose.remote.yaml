@@ -1,0 +1,73 @@
+# Docker Compose file for LAMMPS on a REMOTE machine (a workstation or a GPU
+# server) that you reach over SSH.  Nothing but Docker has to be installed there:
+# the images are built on the remote engine from the checkout on THIS computer,
+# which Docker sends over SSH, so the remote machine needs no clone of the
+# repository and no credentials for it.
+#
+# One-time setup (a Docker context stores the SSH address of the engine):
+#
+#   docker context create lammps-remote --docker "host=ssh://user@server"
+#   export DOCKER_CONTEXT=lammps-remote        # or: docker --context lammps-remote compose ...
+#   export LAMMPS_WORK=/home/user/lammps-work  # optional, a directory ON THE REMOTE MACHINE
+#   export LAMMPS_USER=1000:1000               # with LAMMPS_WORK: id -u / id -g of "user" there
+#   export COMPOSE_PROFILES=gpu                # only if the server has an NVIDIA GPU
+#
+# Then, from any directory of this computer:
+#
+#   docker compose -f docker/compose.remote.yaml up -d --build   # build images, start containers
+#   docker compose -f docker/compose.remote.yaml exec mpi mpirun -np 8 lmp -in in.melt
+#   docker compose -f docker/compose.remote.yaml run --rm gpu lmp -sf gpu -pk gpu 1 -in in.melt
+#   docker compose -f docker/compose.remote.yaml down            # remove the containers
+#
+# Differences from compose.yaml (which is for the engine of this computer):
+#
+#   * /work is NOT the current directory (that path would not exist on the
+#     remote machine).  By default it is the Docker volume "lammps-work", which
+#     lives on the remote machine and survives `down`.  To use a directory of the
+#     remote machine instead, set LAMMPS_WORK to its absolute path; create it
+#     first (Docker would create it owned by root) and set LAMMPS_USER to your
+#     uid:gid there, so that the output files belong to you.
+#   * the containers stay up (`up -d`): they run "sleep infinity" and restart after
+#     a reboot of the server, so that `exec` works at any time.  `run --rm` starts
+#     a one-off container instead and runs the command you give it.
+#   * no "devel" service: it would mount the source of this computer.
+#
+# All other settings are those of compose.yaml (LAMMPS_IMAGE, BASE_IMAGE,
+# LAMMPS_PACKAGES, EXTRA_CMAKE_ARGS, GPU_*, GIT_REVISION ...; docker/README.md).
+
+name: lammps-remote
+
+x-remote: &remote
+  volumes: !override
+    - ${LAMMPS_WORK:-lammps-work}:/work
+  command: ["sleep", "infinity"]
+  init: true
+  restart: unless-stopped
+
+services:
+  serial:
+    <<: *remote
+    extends:
+      file: compose.yaml
+      service: serial
+
+  mpi:
+    <<: *remote
+    extends:
+      file: compose.yaml
+      service: mpi
+
+  openmp:
+    <<: *remote
+    extends:
+      file: compose.yaml
+      service: openmp
+
+  gpu:                             # profile "gpu": COMPOSE_PROFILES=gpu or --profile gpu
+    <<: *remote
+    extends:
+      file: compose.yaml
+      service: gpu
+
+volumes:
+  lammps-work:

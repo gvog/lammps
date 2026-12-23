@@ -1,0 +1,139 @@
+# Docker Compose file for the LAMMPS images of this repository.
+#
+# It builds the same images as docker/build.sh (same Dockerfile, same tags
+# lammps-fork:<variant>) and runs them with your working directory mounted on
+# /work.  Use it from the directory that holds your LAMMPS input files:
+#
+#   export GIT_REVISION=$(git -C <repo> describe --always --dirty)   # optional label
+#   docker compose -f <repo>/docker/compose.yaml build serial mpi openmp
+#   docker compose -f <repo>/docker/compose.yaml run --rm mpi mpirun -np 4 lmp -in in.melt
+#
+# (inside <repo>/docker a plain `docker compose build` and `docker compose run
+# --rm ...` do the same).  Services:
+#
+#   serial   no MPI, no threads
+#   mpi      MPI (Open MPI)
+#   openmp   OpenMP threads; OPENMP and KOKKOS (OpenMP backend) packages
+#   gpu      MPI + OpenMP + GPU package (CUDA); profile "gpu": needs an x86_64
+#            host with an NVIDIA GPU, driver and NVIDIA Container Toolkit
+#   devel    toolchain only, with the repository mounted on /src; profile "devel"
+#
+# The CPU services are built by `docker compose build`.  A service with a
+# profile is built or started only when it is named (`docker compose build gpu`,
+# `docker compose run --rm gpu ...`) or when the profile is switched on
+# (`--profile gpu`).
+#
+# For a Docker engine on ANOTHER computer (reached over SSH) use compose.remote.yaml:
+# the current directory of this computer does not exist there.
+#
+# Settings are environment variables, from the shell or from a file named .env
+# in this folder (git does not ignore that file: do not commit it); see
+# docker/README.md for the full list:
+#
+#   LAMMPS_IMAGE        image name prefix                          (lammps-fork)
+#   LAMMPS_WORK         ABSOLUTE path mounted on /work             (current directory)
+#   LAMMPS_USER         user[:group] of the container, e.g. "$(id -u):$(id -g)"
+#                       so that output files belong to you on Linux (image user lammps)
+#   BASE_IMAGE, LAMMPS_PACKAGES, WITH_KOKKOS_OPENMP, EXTRA_CMAKE_ARGS, BUILD_JOBS,
+#   CUDA_VERSION, CUDA_UBUNTU, GPU_PREC, GPU_MULTIARCH, GPU_ARCH, GIT_REVISION
+#                       build settings; unset means the default of docker/Dockerfile
+
+name: lammps-fork
+
+# Everything the services have in common.  A build argument that is listed
+# without a value takes its value from the environment; if the variable is not
+# set, the default of the Dockerfile applies.
+x-build: &build
+  context: ..                      # the repository root
+  dockerfile: docker/Dockerfile
+
+x-cpu-args: &cpu-args
+  BASE_IMAGE:
+  LAMMPS_PACKAGES:
+  WITH_KOKKOS_OPENMP:
+  BUILD_JOBS:
+  EXTRA_CMAKE_ARGS:
+  GIT_REVISION:
+
+x-lmp: &lmp
+  pull_policy: never               # these images are built here, never pulled from a registry
+  user: ${LAMMPS_USER:-lammps}
+  working_dir: /work
+  volumes:
+    - type: bind
+      source: ${LAMMPS_WORK:-${PWD}}
+      target: /work
+  command: ["lmp", "-h"]
+
+services:
+  serial:
+    <<: *lmp
+    image: ${LAMMPS_IMAGE:-lammps-fork}:serial
+    build:
+      <<: *build
+      target: serial
+      args: *cpu-args
+
+  mpi:
+    <<: *lmp
+    image: ${LAMMPS_IMAGE:-lammps-fork}:mpi
+    build:
+      <<: *build
+      target: mpi
+      args: *cpu-args
+    shm_size: 1gb                  # Open MPI's shared-memory transport; the Docker default is 64 MB
+
+  openmp:
+    <<: *lmp
+    image: ${LAMMPS_IMAGE:-lammps-fork}:openmp
+    build:
+      <<: *build
+      target: openmp
+      args: *cpu-args
+
+  gpu:
+    <<: *lmp
+    profiles: [gpu]
+    image: ${LAMMPS_IMAGE:-lammps-fork}:gpu
+    platform: linux/amd64
+    build:
+      <<: *build
+      target: gpu
+      args:
+        CUDA_VERSION:
+        CUDA_UBUNTU:
+        LAMMPS_PACKAGES:
+        GPU_PREC:
+        GPU_MULTIARCH:
+        GPU_ARCH:
+        BUILD_JOBS:
+        EXTRA_CMAKE_ARGS:
+        GIT_REVISION:
+    shm_size: 1gb
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  devel:
+    profiles: [devel]
+    pull_policy: never
+    image: ${LAMMPS_IMAGE:-lammps-fork}:devel
+    build:
+      <<: *build
+      target: devel
+      args:
+        BASE_IMAGE:
+    user: ${LAMMPS_USER:-root}     # the devel image has no "lammps" user
+    working_dir: /src
+    volumes:
+      - type: bind
+        source: ..
+        target: /src
+        read_only: true
+    command: ["bash"]
+    stdin_open: true
+    tty: true
